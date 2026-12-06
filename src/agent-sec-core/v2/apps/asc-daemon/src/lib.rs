@@ -11,6 +11,8 @@ mod intent;
 pub use intent::intent_from_environment;
 /// Trusted runtime authorization policy loading.
 pub mod authorization;
+mod kubernetes;
+pub use kubernetes::bootstrap as bootstrap_container_policy;
 mod scope_discovery;
 pub use scope_discovery::{ScopeDiscoveryJob, ScopeDiscoveryRegistry};
 mod bootstrap;

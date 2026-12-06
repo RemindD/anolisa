@@ -14,20 +14,96 @@ use asc_pap::{
 use asc_policy_repository::{BindingIntentReceipt, BindingStateSnapshot, StoreError};
 use asc_policy_types::{
     Validate,
-    binding::{BindingScope, BindingStatus, BindingView, PreparedBinding},
+    binding::{
+        BindingInstance, BindingScope, BindingStatus, BindingView, ContainerIdentity,
+        PreparedBinding,
+    },
     policy::{DeploymentBackend, PreparedPolicy},
     process_discovery::ProcessIdentity,
     scope::{PreparedScope, ScopeSelector, ScopeStatus},
     target::{Failure, FailureKind},
 };
 use rusqlite::{OptionalExtension, params};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const AUTOMATIC_RECORD_LIMIT: usize = 4096;
 pub(super) const AUTOMATIC_BYTE_LIMIT: usize = 16 * 1024 * 1024;
 const AUTOMATIC_SOURCE_FILTER: &str = "json_extract(current_json,'$.template.language')='cedar'";
 
 impl PapRepository for SqlitePolicyRepository {
+    fn recheck_container_bindings(
+        &self,
+        key: &ResourceId,
+    ) -> Result<Vec<BindingIntentReceipt>, PapError> {
+        self.access(true, |tx| {
+            let scope = read_scope(tx, key)?.ok_or(PapError::NotFound)?;
+            if !matches!(
+                scope.scope.selector,
+                ScopeSelector::KubernetesContainerCgroup { .. }
+            ) {
+                return Err(PapError::Conflict.into());
+            }
+            let mut pending = Vec::new();
+            for id in binding_ids(tx, key)? {
+                let mut b = read_binding(tx, &id)?.ok_or(StoreError::Corrupt)?;
+                // The enforcer reads trusted container objects at startup. A
+                // replacement may now be registered even if its first attempt
+                // was refused. Retry once on recovery, never on every Pod watch.
+                let status = &b.binding.status;
+                let registration_pending = status.phase == BindingStatus::ApplyFailed
+                    && status.error.as_ref().is_some_and(|error| {
+                        error.code == "AGENTSIGHT_TARGET_IDENTITY_UNAVAILABLE"
+                    });
+                if status.phase == BindingStatus::Ready || registration_pending {
+                    change_status(&mut b, BindingStatus::PendingApply.into())?;
+                    save_binding(tx, &b)?;
+                    pending.push(receipt(&b));
+                }
+            }
+            Ok(pending)
+        })
+        .map_err(RepositoryError::pap)
+    }
+    fn bootstrap_container_policy(&self, scope: &PreparedScope) -> Result<(), PapError> {
+        asc_pap::validate_scope_assignment(scope)?;
+        let [policy] = scope.policy_snapshots.as_slice() else {
+            return Err(PapError::Conflict);
+        };
+        if !matches!(
+            scope.selector,
+            ScopeSelector::KubernetesContainerCgroup { .. }
+        ) || policy.revision.get() != 1
+            || scope.status != ScopeStatus::Active
+        {
+            return Err(PapError::Conflict);
+        }
+        asc_pap::validate_container_policy(policy)?;
+        self.access(true, |tx| {
+            if read_policy(tx, &policy.policy_id)?.is_some() {
+                return Ok(());
+            }
+            let encoded = encode(policy)?;
+            if asc_pap::is_automatic_source(policy) {
+                check_automatic_capacity(tx, Some((&policy.policy_id, encoded.len())))?;
+            }
+            let active: usize = tx.query_row(
+                "SELECT count(*) FROM scopes WHERE phase='ACTIVE'",
+                [],
+                |r| r.get(0),
+            )?;
+            if active >= asc_pap::MAX_ACTIVE_SCOPES {
+                return Err(PapError::Unavailable.into());
+            }
+            tx.execute(
+                "INSERT INTO policies VALUES(?1,1,?2)",
+                params![policy.policy_id.as_str(), encoded],
+            )?;
+            insert_scope(tx, scope)?;
+            advance_policy_generation(tx)?;
+            Ok(())
+        })
+        .map_err(RepositoryError::pap)
+    }
     fn put_policy(&self, policy: &PreparedPolicy) -> Result<PreparedPolicy, PapError> {
         if policy.deployment.is_some() {
             return Err(PapError::InvalidPolicy(
@@ -71,6 +147,7 @@ impl PapRepository for SqlitePolicyRepository {
                  current_json=excluded.current_json",
                 params![policy.policy_id.as_str(), policy.revision.get(), encoded],
             )?;
+            revise_container_scopes(tx, &policy.policy_id, Some(policy))?;
             advance_policy_generation(tx)?;
             Ok(policy.clone())
         })
@@ -167,6 +244,7 @@ impl PapRepository for SqlitePolicyRepository {
                 "UPDATE policies SET current_json=NULL WHERE policy_id=?1",
                 [key.as_str()],
             )?;
+            revise_container_scopes(tx, key, None)?;
             advance_policy_generation(tx)?;
             Ok(current)
         })
@@ -183,6 +261,12 @@ impl PapRepository for SqlitePolicyRepository {
                     .and_then(|s| s.current)
                     .filter(|p| p.revision == policy.revision)
                     .ok_or(PapError::ReferencedPolicyRevisionNotFound)?;
+                if matches!(
+                    scope.selector,
+                    ScopeSelector::KubernetesContainerCgroup { .. }
+                ) {
+                    asc_pap::validate_container_policy(&original)?;
+                }
                 if asc_pap::manual_snapshot(original.clone())? != *policy {
                     return Err(PapError::ReferencedPolicyRevisionNotFound.into());
                 }
@@ -366,7 +450,7 @@ impl PapRepository for SqlitePolicyRepository {
                         | BindingStatus::Ready
                         | BindingStatus::ApplyFailed
                 ) {
-                    instances.insert(binding.spec.scope.process);
+                    instances.extend(binding.spec.scope.instance.process().cloned());
                 }
             }
             Ok(ScopeDiscoverySeed {
@@ -460,91 +544,35 @@ impl PapRepository for SqlitePolicyRepository {
         uids: &std::collections::BTreeMap<ProcessIdentity, u32>,
         generation: Option<u64>,
     ) -> Result<Vec<BindingIntentReceipt>, PapError> {
-        self.access(true, |tx| {
-            let scope = read_scope(tx, key)?.ok_or(PapError::NotFound)?;
-            if scope.scope.status != ScopeStatus::Active {
-                return Err(PapError::OperationInProgress.into());
-            }
-            if scope.generation != generation {
-                return Err(PapError::Conflict.into());
-            }
-            if let ScopeSelector::Pid { pid } = scope.scope.selector {
-                if instances.len() > 1 || instances.first().is_some_and(|p| p.pid != pid) {
-                    return Err(PapError::Conflict.into());
-                }
-                if let Some(instance) = instances.first() {
-                    if scope.pin.as_ref().is_some_and(|pin| pin != instance) {
-                        return Err(PapError::Conflict.into());
-                    }
-                    if scope.pin.is_none() {
-                        tx.execute(
-                            "UPDATE scopes SET pinned_process_json=?2 WHERE scope_id=?1",
-                            params![key.as_str(), encode(instance)?],
-                        )?;
-                        #[cfg(feature = "fault-injection")]
-                        fail::fail_point!("policy.sqlite.instances.pinned");
-                    }
-                }
-            }
-            let mut changed = Vec::new();
-            let mut known = BTreeSet::new();
-            for binding_id in binding_ids(tx, key)? {
-                let mut binding = read_binding(tx, &binding_id)?.ok_or(StoreError::Corrupt)?;
-                known.insert((
-                    binding.binding.spec.policy.policy_id.clone(),
-                    binding.binding.spec.scope.process.clone(),
-                ));
-                let changed_binding =
-                    reconcile_existing(&mut binding, &scope.scope, instances, uids)?;
-                if changed_binding {
-                    save_binding(tx, &binding)?;
-                    changed.push(receipt(&binding));
-                }
-            }
-            for instance in instances {
-                if scope.scope.automatic_backend().is_some()
-                    && scope
-                        .scope
-                        .owner_uid
-                        .is_some_and(|uid| uids.get(instance) != Some(&uid))
-                {
-                    continue;
-                }
-                for policy in &scope.scope.policy_snapshots {
-                    if !known.insert((policy.policy_id.clone(), instance.clone())) {
-                        continue;
-                    }
-                    let snapshot = BindingStateSnapshot {
-                        binding: BindingView {
-                            spec: PreparedBinding {
-                                binding_id: id(uuid::Uuid::new_v4().to_string())?,
-                                binding_revision: Revision::new(1)
-                                    .map_err(|_| StoreError::Invalid)?,
-                                policy: policy.clone(),
-                                scope: BindingScope {
-                                    scope_id: key.clone(),
-                                    selector: scope.scope.selector.clone(),
-                                    process: instance.clone(),
-                                },
-                            },
-                            status: BindingStatus::PendingApply.into(),
-                        },
-                        status_version: 1,
-                        deployments: Vec::new(),
-                    };
-                    snapshot
-                        .binding
-                        .validate()
-                        .map_err(PapError::InvalidBinding)?;
-                    save_binding(tx, &snapshot)?;
-                    #[cfg(feature = "fault-injection")]
-                    fail::fail_point!("policy.sqlite.instances.binding_inserted");
-                    changed.push(receipt(&snapshot));
-                }
-            }
-            Ok(changed)
-        })
-        .map_err(RepositoryError::pap)
+        self.sync_subjects(
+            key,
+            &instances
+                .iter()
+                .cloned()
+                .map(BindingInstance::Process)
+                .collect::<Vec<_>>(),
+            uids,
+            generation,
+            false,
+        )
+    }
+    fn sync_container_instance(
+        &self,
+        key: &ResourceId,
+        instance: Option<&ContainerIdentity>,
+        generation: Option<u64>,
+    ) -> Result<Vec<BindingIntentReceipt>, PapError> {
+        self.sync_subjects(
+            key,
+            &instance
+                .cloned()
+                .map(BindingInstance::KubernetesContainerCgroup)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            &BTreeMap::new(),
+            generation,
+            true,
+        )
     }
     fn retry_scope(&self, key: &ResourceId) -> Result<Vec<BindingIntentReceipt>, PapError> {
         self.access(true, |tx| {
@@ -899,21 +927,196 @@ fn automatic_sources(
     Ok(sources)
 }
 
+impl SqlitePolicyRepository {
+    fn sync_subjects(
+        &self,
+        key: &ResourceId,
+        instances: &[BindingInstance],
+        uids: &std::collections::BTreeMap<ProcessIdentity, u32>,
+        generation: Option<u64>,
+        container: bool,
+    ) -> Result<Vec<BindingIntentReceipt>, PapError> {
+        self.access(true, |tx| {
+            let scope = read_scope(tx, key)?.ok_or(PapError::NotFound)?;
+            if scope.scope.status != ScopeStatus::Active {
+                return Err(PapError::OperationInProgress.into());
+            }
+            if scope.generation != generation {
+                return Err(PapError::Conflict.into());
+            }
+            if matches!(
+                scope.scope.selector,
+                ScopeSelector::KubernetesContainerCgroup { .. }
+            ) != container
+            {
+                return Err(PapError::Conflict.into());
+            }
+            if let ScopeSelector::Pid { pid } = scope.scope.selector {
+                let instances: Vec<_> = instances
+                    .iter()
+                    .filter_map(BindingInstance::process)
+                    .collect();
+                if instances.len() > 1 || instances.first().is_some_and(|p| p.pid != pid) {
+                    return Err(PapError::Conflict.into());
+                }
+                if let Some(&instance) = instances.first() {
+                    if scope.pin.as_ref().is_some_and(|pin| pin != instance) {
+                        return Err(PapError::Conflict.into());
+                    }
+                    if scope.pin.is_none() {
+                        tx.execute(
+                            "UPDATE scopes SET pinned_process_json=?2 WHERE scope_id=?1",
+                            params![key.as_str(), encode(instance)?],
+                        )?;
+                        #[cfg(feature = "fault-injection")]
+                        fail::fail_point!("policy.sqlite.instances.pinned");
+                    }
+                }
+            }
+            let mut changed = Vec::new();
+            let mut known = BTreeSet::new();
+            for binding_id in binding_ids(tx, key)? {
+                let mut binding = read_binding(tx, &binding_id)?.ok_or(StoreError::Corrupt)?;
+                known.insert((
+                    binding.binding.spec.policy.policy_id.clone(),
+                    binding.binding.spec.scope.instance.clone(),
+                ));
+                let changed_binding =
+                    reconcile_existing(&mut binding, &scope.scope, instances, uids)?;
+                if changed_binding {
+                    save_binding(tx, &binding)?;
+                    changed.push(receipt(&binding));
+                }
+            }
+            for instance in instances {
+                if scope.scope.automatic_backend().is_some()
+                    && scope.scope.owner_uid.is_some_and(|uid| {
+                        instance.process().and_then(|p| uids.get(p)) != Some(&uid)
+                    })
+                {
+                    continue;
+                }
+                for policy in &scope.scope.policy_snapshots {
+                    if !known.insert((policy.policy_id.clone(), instance.clone())) {
+                        continue;
+                    }
+                    let snapshot = BindingStateSnapshot {
+                        binding: BindingView {
+                            spec: PreparedBinding {
+                                binding_id: id(uuid::Uuid::new_v4().to_string())?,
+                                binding_revision: Revision::new(1)
+                                    .map_err(|_| StoreError::Invalid)?,
+                                policy: policy.clone(),
+                                scope: BindingScope {
+                                    scope_id: key.clone(),
+                                    selector: scope.scope.selector.clone(),
+                                    instance: instance.clone(),
+                                },
+                            },
+                            status: BindingStatus::PendingApply.into(),
+                        },
+                        status_version: 1,
+                        deployments: Vec::new(),
+                    };
+                    snapshot
+                        .binding
+                        .validate()
+                        .map_err(PapError::InvalidBinding)?;
+                    save_binding(tx, &snapshot)?;
+                    #[cfg(feature = "fault-injection")]
+                    fail::fail_point!("policy.sqlite.instances.binding_inserted");
+                    changed.push(receipt(&snapshot));
+                }
+            }
+            Ok(changed)
+        })
+        .map_err(RepositoryError::pap)
+    }
+}
+
+// Keep explicit assignment membership while following authorized updates to its Policy head.
+fn revise_container_scopes(
+    tx: &rusqlite::Transaction<'_>,
+    key: &ResourceId,
+    policy: Option<&PreparedPolicy>,
+) -> Result<(), RepositoryError> {
+    let mut query = tx.prepare(
+        "SELECT scope_id FROM scopes WHERE phase='ACTIVE'
+         AND json_extract(assignment_json,'$.selector.kind')='kubernetes_container_cgroup'",
+    )?;
+    let ids = query
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for scope_id in ids {
+        let key_scope = id(scope_id)?;
+        let mut record = read_scope(tx, &key_scope)?.ok_or(StoreError::Corrupt)?;
+        let Some(i) = record
+            .scope
+            .policy_snapshots
+            .iter()
+            .position(|p| p.policy_id == *key)
+        else {
+            continue;
+        };
+        if let Some(policy) = policy {
+            asc_pap::validate_container_policy(policy)?;
+            record.scope.policy_snapshots[i] = policy.clone();
+        } else {
+            record.scope.policy_snapshots.remove(i);
+        }
+        if record.scope.policy_snapshots.is_empty() {
+            tx.execute(
+                "UPDATE scopes SET phase='DELETING' WHERE scope_id=?1",
+                [key_scope.as_str()],
+            )?;
+        } else {
+            asc_pap::validate_scope_assignment(&record.scope)?;
+            let generation = record
+                .generation
+                .and_then(|n| n.checked_add(1))
+                .ok_or(StoreError::Corrupt)?;
+            crate::records::replace_scope_assignment(tx, &record.scope, generation)?;
+        }
+        for binding_id in binding_ids(tx, &key_scope)? {
+            let mut b = read_binding(tx, &binding_id)?.ok_or(StoreError::Corrupt)?;
+            if b.binding.spec.policy.policy_id != *key {
+                continue;
+            }
+            let known = [b.binding.spec.scope.instance.clone()];
+            let changed = if policy.is_some() {
+                reconcile_existing(&mut b, &record.scope, &known, &BTreeMap::new())?
+            } else {
+                retire(&mut b)?
+            };
+            if changed {
+                save_binding(tx, &b)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn reconcile_existing(
     binding: &mut BindingStateSnapshot,
     scope: &PreparedScope,
-    instances: &[ProcessIdentity],
+    instances: &[BindingInstance],
     uids: &std::collections::BTreeMap<ProcessIdentity, u32>,
 ) -> Result<bool, RepositoryError> {
     let Some(policy) = scope
         .policy_snapshots
         .iter()
         .find(|policy| policy.policy_id == binding.binding.spec.policy.policy_id)
-        .filter(|_| instances.contains(&binding.binding.spec.scope.process))
+        .filter(|_| instances.contains(&binding.binding.spec.scope.instance))
     else {
         return retire(binding);
     };
-    let Some(backend) = scope.automatic_backend() else {
+    let Some(backend) = scope.automatic_backend().or_else(|| {
+        matches!(
+            scope.selector,
+            ScopeSelector::KubernetesContainerCgroup { .. }
+        )
+        .then_some(DeploymentBackend::ActPlane)
+    }) else {
         return Ok(false);
     };
     if matches!(
@@ -935,9 +1138,16 @@ fn reconcile_existing(
         binding.binding.spec.policy = policy.clone();
         binding.binding.status.deployments.clear();
     } else if binding.binding.status.phase != BindingStatus::ApplyFailed
-        || scope
-            .owner_uid
-            .is_some_and(|uid| uids.get(&binding.binding.spec.scope.process) != Some(&uid))
+        || scope.owner_uid.is_some_and(|uid| {
+            binding
+                .binding
+                .spec
+                .scope
+                .instance
+                .process()
+                .and_then(|p| uids.get(p))
+                != Some(&uid)
+        })
         || !binding
             .binding
             .status

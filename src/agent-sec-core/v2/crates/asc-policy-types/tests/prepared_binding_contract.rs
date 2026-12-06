@@ -23,7 +23,10 @@ fn complete_binding_round_trips_and_validates_as_one_boundary_document() {
     binding.validate().unwrap();
     assert_eq!(binding.binding_revision.get(), 7);
     assert_eq!(binding.policy.revision.get(), 1);
-    assert_eq!(binding.scope.process.start_time, 987_654);
+    assert_eq!(
+        binding.scope.instance.process().unwrap().start_time,
+        987_654
+    );
     assert_eq!(serde_json::to_value(binding).unwrap(), expected);
 }
 
@@ -273,4 +276,33 @@ fn scheduling_rejection_allows_only_corresponding_pending_failure() {
     PendingDelete.validate_successor(DeleteFailed).unwrap();
     assert!(PendingApply.validate_successor(DeleteFailed).is_err());
     assert!(PendingDelete.validate_successor(ApplyFailed).is_err());
+}
+
+#[test]
+fn container_scope_rejects_mixed_subjects_and_fences_kernel_identity() {
+    let mut spec = serde_json::to_value(prepared_binding()).unwrap();
+    let scope = &mut spec["scope"];
+    let uid = "138579a1-c374-472d-8418-d860c751e5cf";
+    scope["selector"] = serde_json::json!({"kind":"kubernetes_container_cgroup","podUid":uid,"containerName":"agent"});
+    scope["kubernetesContainerCgroup"] = serde_json::json!({"podUid":uid,"containerName":"agent","containerId":format!("containerd://{}","a".repeat(64)),
+        "bootId":"10101010-1010-4010-8010-101010101010","hierarchy":"memory_v1","cgroupId":u64::MAX});
+    assert!(serde_json::from_value::<PreparedBinding>(spec.clone()).is_err());
+    spec["scope"].as_object_mut().unwrap().remove("process");
+    let binding: PreparedBinding = serde_json::from_value(spec.clone()).unwrap();
+    binding.validate().unwrap();
+    assert_eq!(serde_json::to_value(binding).unwrap(), spec);
+    for (field, value) in [
+        ("containerName", serde_json::json!("other")),
+        ("cgroupId", serde_json::json!(1)),
+        ("containerId", serde_json::json!("containerd://abcd")),
+    ] {
+        let mut wrong = spec.clone();
+        wrong["scope"]["kubernetesContainerCgroup"][field] = value;
+        assert!(
+            serde_json::from_value::<PreparedBinding>(wrong)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+    }
 }

@@ -10,6 +10,8 @@ use asc_policy_types::{
 use std::os::unix::fs::PermissionsExt;
 
 mod common;
+#[path = "../src/table.rs"]
+mod released_schema;
 use common::{Repository, private_dir, seed, transition};
 
 fn each(test: impl Fn(&dyn Repository)) {
@@ -267,8 +269,11 @@ when { resource.host == "api.github.com" && context.input.method == "GET" && con
             Err(PapError::Conflict)
         );
         if with_binding {
-            repo.sync_scope_instances(&scope.scope_id, &[fixture.scope.process])
-                .unwrap();
+            repo.sync_scope_instances(
+                &scope.scope_id,
+                &[fixture.scope.instance.process().unwrap().clone()],
+            )
+            .unwrap();
         }
         repo.delete_policy_revision(&policy.policy_id, policy.revision)
             .unwrap();
@@ -380,7 +385,16 @@ fn reopen_preserves_snapshots_versions_receipts_and_pid_pin() {
         .unwrap();
     assert_eq!(
         seed.pinned_process,
-        Some(initial.binding.spec.scope.process.clone())
+        Some(
+            initial
+                .binding
+                .spec
+                .scope
+                .instance
+                .process()
+                .unwrap()
+                .clone()
+        )
     );
     assert_eq!(
         seed.scope.policy_snapshots,
@@ -411,7 +425,26 @@ fn strict_open_rejects_unknown_schema_and_preserves_files() {
     );
 }
 
+fn restore_v3_bindings(db: &rusqlite::Connection) {
+    let old = released_schema::POLICY_TABLES
+        .iter()
+        .find(|table| table.name == "bindings")
+        .unwrap();
+    let columns = old
+        .columns
+        .iter()
+        .map(|c| c.name)
+        .collect::<Vec<_>>()
+        .join(",");
+    db.execute_batch("ALTER TABLE bindings RENAME TO test_bindings; DROP INDEX bindings_by_scope")
+        .unwrap();
+    db.execute_batch(&old.create_table_sql()).unwrap();
+    db.execute_batch(&old.create_index_sql(&old.indexes[0]))
+        .unwrap();
+    db.execute_batch(&format!("INSERT INTO bindings ({columns}) SELECT {columns} FROM test_bindings; DROP TABLE test_bindings")).unwrap();
+}
 fn restore_v1_schema(db: &rusqlite::Connection) {
+    restore_v3_bindings(db);
     db.execute_batch(
         "DROP TABLE cedar_source_history; DROP TABLE policy_generation; PRAGMA user_version=1",
     )
@@ -791,9 +824,16 @@ fn discovery_is_idempotent_and_pages_use_global_byte_order() {
     each(|repo| {
         let initial = seed(repo);
         let scope = &initial.binding.spec.scope.scope_id;
-        let process = &initial.binding.spec.scope.process;
+        let process = initial
+            .binding
+            .spec
+            .scope
+            .instance
+            .process()
+            .unwrap()
+            .clone();
         for _ in 0..3 {
-            repo.sync_scope_instances(scope, std::slice::from_ref(process))
+            repo.sync_scope_instances(scope, std::slice::from_ref(&process))
                 .unwrap();
         }
         assert_eq!(repo.list_bindings(10, 0).unwrap().total, 1);
@@ -923,7 +963,14 @@ fn batch_discovery_and_cleanup_keep_all_children_atomic() {
     repo.put_scope(&scope).unwrap();
     let instances: Vec<_> = (10_000..10_200)
         .map(|pid| {
-            let mut instance = initial.binding.spec.scope.process.clone();
+            let mut instance = initial
+                .binding
+                .spec
+                .scope
+                .instance
+                .process()
+                .unwrap()
+                .clone();
             instance.pid = pid;
             instance
         })
@@ -1005,7 +1052,7 @@ fn general_policy_rules_survive_reopen_in_current_scope_and_binding_snapshots() 
         bindings.extend(
             repo.sync_scope_instances(
                 &scope.scope_id,
-                std::slice::from_ref(&binding.scope.process),
+                std::slice::from_ref(binding.scope.instance.process().unwrap()),
             )
             .unwrap(),
         );
@@ -1079,7 +1126,10 @@ fn cedar_snapshots_reload_after_update_delete_and_restart_using_their_saved_sche
     };
     repo.put_scope(&scope).unwrap();
     let intent = repo
-        .sync_scope_instances(&scope.scope_id, &[fixture.scope.process])
+        .sync_scope_instances(
+            &scope.scope_id,
+            &[fixture.scope.instance.process().unwrap().clone()],
+        )
         .unwrap()
         .remove(0);
     let mut updated_source = source.clone();
@@ -1121,7 +1171,7 @@ fn cedar_snapshots_reload_after_update_delete_and_restart_using_their_saved_sche
     assert_eq!(
         db.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
             .unwrap(),
-        3
+        4
     );
     let saved: String = db
         .query_row("SELECT spec_json FROM bindings", [], |r| r.get(0))
@@ -1434,6 +1484,7 @@ fn cedar_upgrade_rolls_back_when_converted_heads_exceed_either_quota() {
         let path = dir.path().join("policy-state.db");
         drop(SqlitePolicyRepository::open(&path).unwrap());
         let db = rusqlite::Connection::open(&path).unwrap();
+        restore_v3_bindings(&db);
         db.execute_batch("DROP TABLE cedar_source_history; PRAGMA user_version=2")
             .unwrap();
 
@@ -1643,6 +1694,7 @@ fn v2_responsibilities_survive_upgrade_without_synthesized_stage_results() {
     };
     drop(repo);
     let db = rusqlite::Connection::open(&path).unwrap();
+    restore_v3_bindings(&db);
     db.execute_batch("DROP TABLE cedar_source_history; PRAGMA user_version=2")
         .unwrap();
     let targets = vec![existing];
@@ -1661,6 +1713,203 @@ fn v2_responsibilities_survive_upgrade_without_synthesized_stage_results() {
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        3
+        4
     );
+}
+
+fn check_container_registration_recovery(
+    db: &SqlitePolicyRepository,
+    id: &ResourceId,
+    instance: &asc_policy_types::binding::ContainerIdentity,
+    first: &BindingIntentReceipt,
+) {
+    // A static provider can reject a new container until the sidecar
+    // restarts. Recovery must reuse the exact version and instance.
+    let initial = db.get_binding_snapshot(&first.spec.binding_id).unwrap();
+    let mut failed = initial.clone();
+    failed.binding.status.phase = BindingStatus::ApplyFailed;
+    failed.binding.status.error = Some(asc_policy_types::target::Failure::new(
+        asc_policy_types::target::FailureKind::Rejected,
+        "AGENTSIGHT_TARGET_IDENTITY_UNAVAILABLE",
+    ));
+    assert!(matches!(
+        db.compare_exchange_binding_state(&initial, &BindingStateWrite::new(failed))
+            .unwrap(),
+        WriteResult::Applied(_)
+    ));
+    assert!(
+        db.sync_container_instance(id, Some(instance), Some(1))
+            .unwrap()
+            .is_empty()
+    );
+    let pending = db.recheck_container_bindings(id).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].spec, first.spec);
+    assert_eq!(pending[0].status.phase, BindingStatus::PendingApply);
+    assert!(db.recheck_container_bindings(id).unwrap().is_empty());
+}
+
+#[test]
+fn container_policy_tracks_replacements_revisions_and_revocation_across_reopen() {
+    use asc_policy_types::binding::{
+        BindingInstance, CgroupHierarchy, ContainerIdentity, PreparedBinding,
+    };
+    use asc_policy_types::scope::{PreparedScope, ScopeSelector, ScopeStatus};
+    let dir = private_dir();
+    let path = dir.path().join("policy-state.db");
+    let db = SqlitePolicyRepository::open(&path).unwrap();
+    let fixture: PreparedBinding = serde_json::from_str(include_str!(
+        "../../asc-policy-types/tests/fixtures/prepared-binding.json"
+    ))
+    .unwrap();
+    let uid = "8745b87b-ecac-4c19-a698-010eb39642a8";
+    let scope = PreparedScope {
+        scope_id: fixture.scope.scope_id,
+        selector: ScopeSelector::KubernetesContainerCgroup {
+            pod_uid: uid.into(),
+            container_name: "agent".into(),
+        },
+        owner_uid: None,
+        status: ScopeStatus::Active,
+        policy_snapshots: vec![fixture.policy.clone()],
+    };
+    db.bootstrap_container_policy(&scope).unwrap();
+    let id = &scope.scope_id;
+    let current = db
+        .get_policy(&fixture.policy.policy_id, fixture.policy.revision)
+        .unwrap();
+    assert_eq!(current, fixture.policy);
+    assert_eq!(db.list_bindings(10, 0).unwrap().total, 0);
+    let mut instance = ContainerIdentity {
+        pod_uid: uid.into(),
+        container_name: "agent".into(),
+        container_id: format!("containerd://{}", "a".repeat(64)),
+        boot_id: "a168fab6-f93d-4e62-b3ef-809658be4a40".into(),
+        hierarchy: CgroupHierarchy::MemoryV1,
+        cgroup_id: 171,
+    };
+    let first = db
+        .sync_container_instance(id, Some(&instance), Some(1))
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(
+        db.sync_container_instance(id, Some(&instance), Some(1))
+            .unwrap()
+            .is_empty()
+    );
+    check_container_registration_recovery(&db, id, &instance, &first);
+    assert!(db.sync_scope_instances(id, &[]).is_err());
+    instance.container_id = format!("containerd://{}", "b".repeat(64));
+    let second = db
+        .sync_container_instance(id, Some(&instance), Some(1))
+        .unwrap()
+        .into_iter()
+        .find(|b| b.spec.binding_id != first.spec.binding_id)
+        .unwrap();
+    assert_eq!(
+        db.get_binding(&first.spec.binding_id).unwrap().status.phase,
+        BindingStatus::PendingDelete
+    );
+    let mut next = current;
+    next.revision = Revision::new(2).unwrap();
+    next.policy_name = "updated".into();
+    db.put_policy(&next).unwrap();
+    assert!(db.sync_container_instance(id, None, Some(1)).is_err());
+    drop(db);
+    let db = SqlitePolicyRepository::open(&path).unwrap();
+    db.bootstrap_container_policy(&scope).unwrap();
+    let b = db.get_binding(&second.spec.binding_id).unwrap();
+    assert_eq!(b.spec.policy, next);
+    assert_eq!(
+        b.spec.scope.instance,
+        BindingInstance::KubernetesContainerCgroup(instance)
+    );
+    assert_eq!(b.status.phase, BindingStatus::PendingApply);
+    db.delete_policy_revision(&next.policy_id, next.revision)
+        .unwrap();
+    drop(db);
+    let db = SqlitePolicyRepository::open(&path).unwrap();
+    db.bootstrap_container_policy(&scope).unwrap();
+    assert!(db.get_policy(&next.policy_id, next.revision).is_err());
+    assert_eq!(
+        db.get_binding(&second.spec.binding_id)
+            .unwrap()
+            .status
+            .phase,
+        BindingStatus::PendingDelete
+    );
+}
+
+#[test]
+fn recovering_with_a_new_pod_uid_withdraws_old_scope_without_retargeting_its_binding() {
+    use asc_policy_types::binding::{CgroupHierarchy, ContainerIdentity, PreparedBinding};
+    use asc_policy_types::scope::{ScopeSelector, ScopeStatus};
+    use std::sync::Arc;
+
+    struct Deployment(ScopeSelector);
+    impl asc_pap::ScopeDiscovery for Deployment {
+        fn configured_container(&self) -> Result<ScopeSelector, PapError> {
+            Ok(self.0.clone())
+        }
+        fn start(&self, _: &asc_pap::ScopeDiscoverySeed) -> Result<(), PapError> {
+            Ok(())
+        }
+        fn stop(&self, _: &ResourceId) -> Result<(), PapError> {
+            Ok(())
+        }
+    }
+    let dir = private_dir();
+    let db = Arc::new(SqlitePolicyRepository::open(&dir.path().join("policy-state.db")).unwrap());
+    let fixture: PreparedBinding = serde_json::from_str(include_str!(
+        "../../asc-policy-types/tests/fixtures/prepared-binding.json"
+    ))
+    .unwrap();
+    let deploy = |uid: &str| {
+        let selector = ScopeSelector::KubernetesContainerCgroup {
+            pod_uid: uid.into(),
+            container_name: "agent".into(),
+        };
+        let pap = asc_pap::PapService::new(db.clone())
+            .with_scope_discovery(Arc::new(Deployment(selector.clone())));
+        pap.bootstrap_container_policy(&selector, "file policy", &fixture.policy.template)
+            .unwrap();
+        pap.recover_scopes().unwrap();
+        db.list_scopes(10, 0)
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|s| s.selector == selector)
+            .unwrap()
+    };
+    let a = "564610a6-d01f-489f-9462-ba455385c699";
+    let b = "c26ad9e8-d720-4749-bda9-5c604c36ad0a";
+    let old = deploy(a);
+    let instance = ContainerIdentity {
+        pod_uid: a.into(),
+        container_name: "agent".into(),
+        container_id: format!("containerd://{}", "b".repeat(64)),
+        boot_id: b.into(),
+        hierarchy: CgroupHierarchy::MemoryV1,
+        cgroup_id: 91,
+    };
+    let binding = db
+        .sync_container_instance(&old.scope_id, Some(&instance), Some(1))
+        .unwrap()
+        .pop()
+        .unwrap();
+    let current = deploy(b);
+    assert_ne!(current.scope_id, old.scope_id);
+    assert_eq!(
+        db.get_scope(&old.scope_id).unwrap().status,
+        ScopeStatus::Deleting
+    );
+    assert_eq!(
+        db.get_binding(&binding.spec.binding_id)
+            .unwrap()
+            .status
+            .phase,
+        BindingStatus::PendingDelete
+    );
+    assert_eq!(db.list_bindings(10, 0).unwrap().total, 1);
 }

@@ -8,6 +8,79 @@ use crate::policy::PreparedPolicy;
 use crate::process_discovery::ProcessIdentity;
 use crate::scope::ScopeSelector;
 
+/// A cgroup number has meaning only within its kernel boot and hierarchy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CgroupHierarchy {
+    UnifiedV2,
+    MemoryV1,
+}
+
+/// Kernel-confirmed realization of one logical Kubernetes container.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContainerIdentity {
+    pub pod_uid: String,
+    pub container_name: String,
+    pub container_id: String,
+    pub boot_id: String,
+    pub hierarchy: CgroupHierarchy,
+    pub cgroup_id: u64,
+}
+
+impl Validate for ContainerIdentity {
+    fn validate(&self) -> Result<(), ValidationError> {
+        use crate::scope::{valid_container_name, valid_uuid};
+        let valid_id = self
+            .container_id
+            .strip_prefix("containerd://")
+            .is_some_and(|id| {
+                id.len() == 64
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            });
+        if !valid_uuid(&self.pod_uid)
+            || !valid_uuid(&self.boot_id)
+            || !valid_container_name(&self.container_name)
+            || !valid_id
+            || self.cgroup_id <= 1
+        {
+            return Err(ValidationError::new(
+                "container",
+                "requires a verified container and non-root cgroup",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Exactly one discovered subject. The process variant retains the original wire field.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BindingInstance {
+    Process(ProcessIdentity),
+    KubernetesContainerCgroup(ContainerIdentity),
+}
+
+impl BindingInstance {
+    /// Mutable access to a process subject, when present.
+    pub fn process_mut(&mut self) -> Option<&mut ProcessIdentity> {
+        match self {
+            Self::Process(p) => Some(p),
+            Self::KubernetesContainerCgroup(_) => None,
+        }
+    }
+    /// Returns the PID identity for process-specific backends.
+    pub fn process(&self) -> Option<&ProcessIdentity> {
+        if let Self::Process(p) = self {
+            Some(p)
+        } else {
+            None
+        }
+    }
+}
+
 /// Assignment provenance and the concrete instance selected for this Binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -16,8 +89,9 @@ pub struct BindingScope {
     pub scope_id: ResourceId,
     /// Original selection criteria, retained for diagnostics.
     pub selector: ScopeSelector,
-    /// Process instance pinned at discovery, including its namespace.
-    pub process: ProcessIdentity,
+    /// Concrete subject pinned at discovery.
+    #[serde(flatten)]
+    pub instance: BindingInstance,
 }
 
 impl Validate for BindingScope {
@@ -25,10 +99,29 @@ impl Validate for BindingScope {
         self.selector.validate().map_err(|error| {
             ValidationError::new(format!("selector.{}", error.path), error.message)
         })?;
-        if self.process.pid == 0
-            || self.process.start_time == 0
-            || self.process.boot_id.is_empty()
-            || self.process.pid_namespace.is_empty()
+        let process = match (&self.selector, &self.instance) {
+            (
+                ScopeSelector::KubernetesContainerCgroup {
+                    pod_uid,
+                    container_name,
+                },
+                BindingInstance::KubernetesContainerCgroup(instance),
+            ) if pod_uid == &instance.pod_uid && container_name == &instance.container_name => {
+                return instance.validate();
+            }
+            (ScopeSelector::KubernetesContainerCgroup { .. }, _)
+            | (_, BindingInstance::KubernetesContainerCgroup(_)) => {
+                return Err(ValidationError::new(
+                    "instance",
+                    "selector and instance disagree",
+                ));
+            }
+            (_, BindingInstance::Process(process)) => process,
+        };
+        if process.pid == 0
+            || process.start_time == 0
+            || process.boot_id.is_empty()
+            || process.pid_namespace.is_empty()
         {
             return Err(ValidationError::new(
                 "process",
@@ -36,7 +129,7 @@ impl Validate for BindingScope {
             ));
         }
         if let ScopeSelector::Pid { pid } = self.selector
-            && pid != self.process.pid
+            && pid != process.pid
         {
             return Err(ValidationError::new(
                 "process.pid",

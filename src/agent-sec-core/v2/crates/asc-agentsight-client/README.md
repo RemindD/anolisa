@@ -38,15 +38,17 @@ the target identity. A wrong route/ID/cleanup tuple is rejected before HTTP.
 
 ## Prepared request contract
 
-The Client accepts `agentsight.actplane.binding.v2`, schema version 2. Plans pin
-the process PID, start time, boot ID and PID namespace. `source.scopeId` is
+The Client accepts `agentsight.actplane.binding.v2`. Process plans use schema
+version 2 and pin PID, start time, boot ID and PID namespace. Container plans
+use schema version 3 and pin the Pod UID, container name, complete containerd
+ID, kernel boot ID, cgroup hierarchy and unsigned 64-bit cgroup ID. `source.scopeId` is
 provenance; there is no `scopeRevision`. Target UUIDs depend on Binding ID/revision.
 
 The policy media type selects either `application/vnd.actplane.dsl.v1` or
 `application/vnd.agentsight.file-protection.v1+json`. Structured content is decoded
 using SecCore's shared `asc-agentsight-protocol` types and sent as
 `file_protection_policy`, with `policy_dsl` omitted. The policy payload itself has
-version 1; this is independent of the version-2 deployment plan. Existing DSL
+version 1 for both execution targets. Existing DSL
 prepared requests retain their original bytes.
 `protections.read` defaults to false and is omitted when false. Read denial
 supports `exact_file` and `directory_tree`. Directory trees accept target-owned
@@ -89,7 +91,13 @@ instead of `localhost` for local HTTP, avoiding reliance on name resolution.
 Certificate verification remains enabled and redirects remain disabled.
 
 Format: `agentsight.enforcement.apply.v2`. Opaque content contains schema version
-2, boot ID, PID namespace, exact POST body bytes and their SHA-256 digest. Cleanup
+2 for PID and 3 for container subjects. Both retain the boot ID, exact POST
+body bytes and their SHA-256 digest. Container requests carry a decimal string
+`cgroup_id` in place of the PID pair. Local replay uses the complete container
+identity, including its cgroup hierarchy. The client uses the existing bindings
+endpoint and checks the returned request, state and domain. A matching existing installation
+is confirmed by querying the binding list. Container updates confirm the new
+revision before deleting the previous target. Cleanup
 contains schema version 2, endpoint and Binding ID/revision. Cleanup does not store
 process identity or request digests. Prepared content is call-local and is not persisted.
 

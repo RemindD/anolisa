@@ -495,7 +495,7 @@ fn superseded_file_policy_withdraws_while_its_scope_remains_over_capacity() {
     );
     let new_ids: std::collections::BTreeSet<_> = changes
         .iter()
-        .filter(|r| r.binding.spec.scope.process == new)
+        .filter(|r| r.binding.spec.scope.instance.process().unwrap() == &new)
         .map(|r| &r.binding.spec.policy.policy_id)
         .collect();
     assert_eq!(

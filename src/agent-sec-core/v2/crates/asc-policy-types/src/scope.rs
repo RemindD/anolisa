@@ -22,6 +22,11 @@ pub enum ScopeSelector {
         #[serde(rename = "match")]
         matcher: ProcessMatcher,
     },
+    /// A trusted deployment's named container in exactly one Kubernetes Pod.
+    KubernetesContainerCgroup {
+        pod_uid: String,
+        container_name: String,
+    },
     /// Caller-observed cgroup id.
     CgroupId { cgroup_id: u64 },
 }
@@ -33,10 +38,46 @@ impl Validate for ScopeSelector {
             Self::CgroupId { cgroup_id: 0 } => {
                 Err(ValidationError::new("cgroupId", "must be positive"))
             }
+            Self::KubernetesContainerCgroup {
+                pod_uid,
+                container_name,
+            } => {
+                if !valid_uuid(pod_uid) || !valid_container_name(container_name) {
+                    return Err(ValidationError::new(
+                        "selector",
+                        "invalid Pod UID or container name",
+                    ));
+                }
+                Ok(())
+            }
             Self::Process { matcher } => matcher.validate(),
             Self::Pid { .. } | Self::CgroupId { .. } => Ok(()),
         }
     }
+}
+
+/// Kubernetes container names are DNS labels.
+pub fn valid_container_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Canonical Linux boot and Kubernetes Pod UUID text used in kernel directory names.
+pub fn valid_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id != "00000000-0000-0000-0000-000000000000"
+        && id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+            }
+        })
 }
 
 /// Exactly one process selection criterion; combinations and unknown fields reject.
@@ -181,6 +222,16 @@ impl Validate for PreparedScope {
             ));
         }
         let backend = self.automatic_backend();
+        if matches!(
+            self.selector,
+            ScopeSelector::KubernetesContainerCgroup { .. }
+        ) && (self.owner_uid.is_some() || self.uses_credentials() || backend.is_some())
+        {
+            return Err(ValidationError::new(
+                "selector",
+                "whole-container assignments accept explicit file policies only",
+            ));
+        }
         for (index, policy) in self.policy_snapshots.iter().enumerate() {
             if policy
                 .deployment

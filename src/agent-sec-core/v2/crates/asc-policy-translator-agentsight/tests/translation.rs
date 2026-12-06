@@ -78,7 +78,12 @@ fn complete_binding_translates_to_the_frozen_agentsight_output() {
         decoded_plan.scope,
         AgentSightScopePlan::ProcessTree {
             root_pid: 4242,
-            process: complete_binding_fixture().scope.process
+            process: complete_binding_fixture()
+                .scope
+                .instance
+                .process()
+                .unwrap()
+                .clone()
         }
     );
     assert_eq!(plan.format, AGENTSIGHT_BINDING_PLAN_FORMAT);
@@ -106,8 +111,59 @@ fn source_preserves_assignment_and_pinned_instance() {
     assert!(value["source"].get("scopeRevision").is_none());
     assert_eq!(
         value["scope"]["process"],
-        serde_json::to_value(&binding.scope.process).unwrap()
+        serde_json::to_value(binding.scope.instance.process().unwrap()).unwrap()
     );
+}
+
+#[test]
+fn container_deletion_compiles_the_whole_native_policy_to_structured_targets() {
+    use asc_agentsight_protocol::{
+        FILE_PROTECTION_POLICY_MEDIA_TYPE, FileProtectionPolicy, FileProtectionTargetKind,
+    };
+    use asc_policy_types::binding::{BindingInstance, CgroupHierarchy, ContainerIdentity};
+
+    let mut binding = complete_binding_fixture();
+    let instance = ContainerIdentity {
+        boot_id: binding.scope.instance.process().unwrap().boot_id.clone(),
+        container_name: "agent".into(),
+        container_id: format!("containerd://{}", "e".repeat(64)),
+        pod_uid: "10000000-0000-4000-8000-000000000099".into(),
+        hierarchy: CgroupHierarchy::MemoryV1,
+        cgroup_id: u64::MAX,
+    };
+    binding.scope.selector = ScopeSelector::KubernetesContainerCgroup {
+        pod_uid: instance.pod_uid.clone(),
+        container_name: instance.container_name.clone(),
+    };
+    binding.scope.instance = BindingInstance::KubernetesContainerCgroup(instance.clone());
+    let TranslationOutcome::Translated(plan) = AgentSightTranslator.translate(&binding).unwrap()
+    else {
+        panic!("expected a container plan");
+    };
+    let plan: AgentSightBindingPlan = serde_json::from_slice(&plan.content).unwrap();
+    assert_eq!(plan.schema_version, 3);
+    assert_eq!(plan.scope, AgentSightScopePlan::Cgroup { instance });
+    assert_eq!(plan.policy.media_type, FILE_PROTECTION_POLICY_MEDIA_TYPE);
+    let policy: FileProtectionPolicy = serde_json::from_str(&plan.policy.content).unwrap();
+    assert_eq!(policy.targets.len(), 2);
+    assert_eq!(policy.targets[0].path, "/etc/agent/config.yaml");
+    assert_eq!(policy.targets[0].kind, FileProtectionTargetKind::ExactFile);
+    assert_eq!(policy.targets[1].path, "/workspace/important");
+    assert_eq!(
+        policy.targets[1].kind,
+        FileProtectionTargetKind::DirectoryTree
+    );
+    assert!(policy.targets.iter().all(|t| t.protections.delete
+        && !t.protections.read
+        && !t.protections.ordinary_write
+        && t.exclusions.is_empty()));
+
+    binding.policy.template = file_policy(vec!["/valid".into(), "/unbounded/*.key".into()]);
+    let TranslationOutcome::Rejected(error) = AgentSightTranslator.translate(&binding).unwrap()
+    else {
+        panic!("one invalid target must reject the whole policy");
+    };
+    assert_eq!(error.code, "RULE_1_UNSUPPORTED_ACTPLANE_GLOB");
 }
 
 #[test]
