@@ -20,6 +20,7 @@ use crate::{
     DEFAULT_AGENTSIGHT_BASE_URL, DEFAULT_AGENTSIGHT_TOKEN_FILE, ENFORCEMENT_BINDINGS_PATH,
     ENFORCEMENT_HEALTH_PATH,
 };
+use asc_policy_types::Validate;
 
 mod reconciliation;
 pub use reconciliation::{
@@ -62,20 +63,33 @@ enum AgentSightDeploymentState {
     Absent,
 }
 
+/// Re-observe the full Kubernetes identity immediately before replay or installation.
+pub type ContainerVerifier =
+    fn(&asc_policy_types::binding::ContainerIdentity) -> std::io::Result<bool>;
+
 /// Side-effecting Client for one configured `AgentSight` endpoint.
 pub struct AgentSightClient<T, R> {
     transport: T,
     process_identity: R,
+    container_verifier: Option<ContainerVerifier>,
     reconcile_route: Option<String>,
     endpoint: Option<String>,
 }
 
 impl<T, R> AgentSightClient<T, R> {
+    /// Uses a trusted resolver to fence cgroup requests against replacement instances.
+    #[must_use]
+    pub fn with_container_verifier(mut self, verifier: ContainerVerifier) -> Self {
+        self.container_verifier = Some(verifier);
+        self
+    }
+
     /// Creates a Client from independently testable transport and process ports.
     pub const fn with_dependencies(transport: T, process_identity: R) -> Self {
         Self {
             transport,
             process_identity,
+            container_verifier: None,
             reconcile_route: None,
             endpoint: None,
         }
@@ -136,18 +150,27 @@ where
         }
         let binding: EnforcementBinding = serde_json::from_slice(&response.body)
             .map_err(|_| retryable("AGENTSIGHT_INVALID_APPLY_RESPONSE"))?;
+        Self::confirmed(request_body, &binding)
+    }
+
+    fn confirmed(
+        request_body: &ApplyBindingRequest,
+        binding: &EnforcementBinding,
+    ) -> Result<AgentSightDeploymentState, AgentSightClientError> {
         if &binding.request != request_body {
             return Err(retryable("AGENTSIGHT_APPLY_RESPONSE_MISMATCH"));
         }
 
         match (binding.state, binding.domain_id) {
-            (EnforcementState::Enforced, Some(_)) => Ok(AgentSightDeploymentState::Present),
+            (EnforcementState::Enforced, Some(id))
+                if request_body.cgroup_id.is_none() || id > 0 =>
+            {
+                Ok(AgentSightDeploymentState::Present)
+            }
             (EnforcementState::Pending | EnforcementState::Degraded, _) => {
                 Err(retryable("AGENTSIGHT_DEPLOYMENT_NOT_READY"))
             }
-            (EnforcementState::Enforced, None) => {
-                Err(retryable("AGENTSIGHT_INVALID_APPLY_RESPONSE"))
-            }
+            (EnforcementState::Enforced, _) => Err(retryable("AGENTSIGHT_INVALID_APPLY_RESPONSE")),
             (
                 EnforcementState::Failed | EnforcementState::Detaching | EnforcementState::Detached,
                 _,
@@ -295,8 +318,12 @@ struct ApplyBindingRequest {
     agent_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_id: Option<String>,
-    root_pid: i32,
-    process_start_time: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    root_pid: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    process_start_time: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cgroup_id: Option<String>,
     policy_id: String,
     policy_revision: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -397,6 +424,9 @@ struct AgentSightPolicyPlan {
     deny_unknown_fields
 )]
 enum AgentSightScopePlan {
+    Cgroup {
+        instance: asc_policy_types::binding::ContainerIdentity,
+    },
     ProcessTree {
         root_pid: i32,
         process: asc_policy_types::process_discovery::ProcessIdentity,
@@ -409,21 +439,29 @@ struct DecodedPlan {
     target_binding_id: Uuid,
     policy_id: ResourceId,
     policy_revision: Revision,
-    root_pid: i32,
+    scope: AgentSightScopePlan,
     policy_dsl: String,
     file_protection_policy: Option<FileProtectionPolicy>,
-    process: asc_policy_types::process_discovery::ProcessIdentity,
 }
 
 impl DecodedPlan {
-    fn request(&self, process_start_time: u64) -> ApplyBindingRequest {
+    fn request(&self) -> ApplyBindingRequest {
+        let (root_pid, process_start_time, cgroup_id) = match &self.scope {
+            AgentSightScopePlan::ProcessTree { root_pid, process } => {
+                (Some(*root_pid), Some(process.start_time), None)
+            }
+            AgentSightScopePlan::Cgroup { instance } => {
+                (None, None, Some(instance.cgroup_id.to_string()))
+            }
+        };
         ApplyBindingRequest {
             binding_id: self.target_binding_id.to_string(),
             // No Agent identity is supplied by the product Binding. The generic
             // AgentSight endpoint accepts an empty attribution string.
             agent_id: String::new(),
             session_id: None,
-            root_pid: self.root_pid,
+            root_pid,
+            cgroup_id,
             process_start_time,
             policy_id: self.policy_id.to_string(),
             policy_revision: self.policy_revision.get().to_string(),
@@ -443,7 +481,13 @@ fn decode_plan(plan: &TargetBindingPlan) -> Result<DecodedPlan, AgentSightClient
     }
     let plan: AgentSightBindingPlan =
         serde_json::from_slice(&plan.content).map_err(|_| rejected("AGENTSIGHT_INVALID_PLAN"))?;
-    if plan.schema_version != BINDING_PLAN_SCHEMA_VERSION {
+    if plan.schema_version
+        != if matches!(plan.scope, AgentSightScopePlan::Cgroup { .. }) {
+            3
+        } else {
+            BINDING_PLAN_SCHEMA_VERSION
+        }
+    {
         return Err(rejected("AGENTSIGHT_UNSUPPORTED_PLAN_SCHEMA"));
     }
     let AgentSightSourceBinding {
@@ -467,12 +511,16 @@ fn decode_plan(plan: &TargetBindingPlan) -> Result<DecodedPlan, AgentSightClient
         }
         _ => return Err(rejected("AGENTSIGHT_UNSUPPORTED_POLICY_ARTIFACT")),
     };
-    let AgentSightScopePlan::ProcessTree { root_pid, process } = plan.scope;
-    if root_pid <= 0
-        || u32::try_from(root_pid).ok() != Some(process.pid)
-        || process.start_time == 0
-        || process.pid_namespace.is_empty()
-    {
+    let valid = match &plan.scope {
+        AgentSightScopePlan::ProcessTree { root_pid, process } => {
+            *root_pid > 0
+                && u32::try_from(*root_pid).ok() == Some(process.pid)
+                && process.start_time > 0
+                && !process.pid_namespace.is_empty()
+        }
+        AgentSightScopePlan::Cgroup { instance } => instance.validate().is_ok(),
+    };
+    if !valid {
         return Err(rejected("AGENTSIGHT_INVALID_SCOPE"));
     }
     Ok(DecodedPlan {
@@ -481,10 +529,9 @@ fn decode_plan(plan: &TargetBindingPlan) -> Result<DecodedPlan, AgentSightClient
         binding_revision,
         policy_id,
         policy_revision,
-        root_pid,
+        scope: plan.scope,
         policy_dsl,
         file_protection_policy,
-        process,
     })
 }
 

@@ -67,6 +67,16 @@ impl ScopeDiscoveryRegistry {
 }
 
 impl asc_pap::ScopeDiscovery for ScopeDiscoveryRegistry {
+    fn configured_container(&self) -> Result<asc_policy_types::scope::ScopeSelector, PapError> {
+        crate::kubernetes::configured_source()
+            .map(crate::kubernetes::Source::selector)
+            .map_err(|error| {
+                PapError::InvalidScope(asc_policy_types::ValidationError::new(
+                    "selector",
+                    error.to_string(),
+                ))
+            })
+    }
     fn start(&self, scope: &asc_pap::ScopeDiscoverySeed) -> Result<(), PapError> {
         let mut guard = self.jobs.lock().map_err(|_| PapError::Unavailable)?;
         let jobs = guard.as_mut().ok_or(PapError::Unavailable)?;
@@ -104,12 +114,27 @@ impl asc_pap::ScopeDiscovery for ScopeDiscoveryRegistry {
 pub struct ScopeDiscoveryJob {
     scope_id: ResourceId,
     stop: Arc<AtomicBool>,
-    state: Arc<Mutex<ScopeDiscoveryState>>,
+    state: Option<Arc<Mutex<ScopeDiscoveryState>>>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl ScopeDiscoveryJob {
     fn spawn(
+        seed: ScopeDiscoverySeed,
+        root: PathBuf,
+        interval: Duration,
+        sink: Arc<dyn asc_pap::ScopeBindingSink>,
+    ) -> Result<Self, PapError> {
+        if matches!(
+            seed.selector,
+            asc_policy_types::scope::ScopeSelector::KubernetesContainerCgroup { .. }
+        ) {
+            return Self::spawn_container(&seed, interval, sink);
+        }
+        Self::spawn_process(seed, root, interval, sink)
+    }
+
+    fn spawn_process(
         mut seed: ScopeDiscoverySeed,
         root: PathBuf,
         interval: Duration,
@@ -212,7 +237,34 @@ impl ScopeDiscoveryJob {
         Ok(Self {
             scope_id,
             stop,
-            state,
+            state: Some(state),
+            worker: Some(worker),
+        })
+    }
+
+    fn spawn_container(
+        seed: &ScopeDiscoverySeed,
+        interval: Duration,
+        sink: Arc<dyn asc_pap::ScopeBindingSink>,
+    ) -> Result<Self, PapError> {
+        let source = crate::kubernetes::source(&seed.selector).map_err(|e| {
+            PapError::InvalidScope(asc_policy_types::ValidationError::new(
+                "selector",
+                e.to_string(),
+            ))
+        })?;
+        let scope_id = seed.scope_id.clone();
+        let key = scope_id.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = stop.clone();
+        let worker = thread::Builder::new()
+            .name("container-discovery".into())
+            .spawn(move || source.run(&key, sink.as_ref(), &cancel, interval))
+            .map_err(|_| PapError::Unavailable)?;
+        Ok(Self {
+            scope_id,
+            stop,
+            state: None,
             worker: Some(worker),
         })
     }
@@ -222,8 +274,10 @@ impl ScopeDiscoveryJob {
     /// # Errors
     /// Returns an error if a worker panicked while holding its state lock.
     pub fn instances(&self) -> io::Result<Vec<ProcessIdentity>> {
-        let state = self
-            .state
+        let Some(state) = &self.state else {
+            return Ok(Vec::new());
+        };
+        let state = state
             .lock()
             .map_err(|_| io::Error::other("scope discovery state poisoned"))?;
         Ok(state.instances().cloned().collect())
@@ -590,7 +644,7 @@ mod tests {
             if pinned {
                 mock_process(&root);
                 let observation = observe(&root, boot_id, previous.pid, FACTS).unwrap();
-                let mut state = job.state.lock().unwrap();
+                let mut state = job.state.as_ref().unwrap().lock().unwrap();
                 state.reconcile(vec![observation], &BTreeSet::from([previous.pid]), true);
                 assert!(state.instances().next().is_none());
                 continue;
@@ -623,7 +677,10 @@ mod tests {
                 .find(|binding| binding.status.phase == BindingStatus::PendingApply)
                 .unwrap();
             assert_ne!(active.spec.binding_id, id);
-            assert_eq!(active.spec.scope.process.boot_id, boot_id);
+            assert_eq!(
+                active.spec.scope.instance.process().unwrap().boot_id,
+                boot_id
+            );
         }
     }
 
@@ -682,7 +739,7 @@ mod tests {
                         .iter()
                         .filter(|binding| {
                             binding.spec.scope.scope_id == assignment.scope_id
-                                && &binding.spec.scope.process == instance
+                                && binding.spec.scope.instance.process().unwrap() == instance
                         })
                         .map(|binding| binding.spec.policy.clone())
                         .collect::<Vec<_>>();

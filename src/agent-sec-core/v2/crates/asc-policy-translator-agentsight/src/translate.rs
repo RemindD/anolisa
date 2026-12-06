@@ -79,7 +79,11 @@ impl AgentSightTranslator {
         };
 
         let target_plan = AgentSightBindingPlan {
-            schema_version: AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION,
+            schema_version: if matches!(scope, AgentSightScopePlan::Cgroup { .. }) {
+                3
+            } else {
+                AGENTSIGHT_BINDING_PLAN_SCHEMA_VERSION
+            },
             source: AgentSightSourceBinding {
                 binding_id: binding.binding_id.clone(),
                 binding_revision: binding.binding_revision,
@@ -108,11 +112,19 @@ fn translate_scope(scope: &BindingScope) -> Result<AgentSightScopePlan, Translat
     if matches!(scope.selector, ScopeSelector::CgroupId { .. }) {
         return Err(rejection("UNSUPPORTED_SCOPE_SELECTOR"));
     }
-    let pid = scope.process.pid;
+    let process = match &scope.instance {
+        asc_policy_types::binding::BindingInstance::KubernetesContainerCgroup(instance) => {
+            return Ok(AgentSightScopePlan::Cgroup {
+                instance: instance.clone(),
+            });
+        }
+        asc_policy_types::binding::BindingInstance::Process(process) => process,
+    };
+    let pid = process.pid;
     let root_pid = i32::try_from(pid).map_err(|_| rejection("UNSUPPORTED_SCOPE_PID_RANGE"))?;
     Ok(AgentSightScopePlan::ProcessTree {
         root_pid,
-        process: scope.process.clone(),
+        process: process.clone(),
     })
 }
 

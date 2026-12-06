@@ -98,7 +98,9 @@ Binding 不按后端拆分。revision 2 的 HTTP/文件混合 Policy 为同一�
 进程名称/path 是选择条件，具体执行实例是另一个字段。PID 实例至少区分 boot、PID
 namespace、PID、start time；发现、入队、重试和实际下发必须保持同一实例，不能在
 重试时重新解释为复用同一 PID 的新进程。进程退出或不再匹配由系统发起清理；局部
-扫描失败不能当作退出或清理完成。PID selector 固定首次发现的实例，不跟随 PID reuse；当前拒绝 cgroup assignment。
+扫描失败不能当作退出或清理完成。PID selector 固定首次发现的实例，不跟随 PID reuse；裸数值选择器 `cgroup_id` 仍被拒绝。
+
+在显式配置 `kubernetes_container_cgroup` 的 osharness 中，Scope 用 Pod UID 和容器名选中业务容器。Binding 保存完整 containerd ID、内核 boot ID、cgroup 层级和 cgroup ID。业务容器重建后创建新 Binding，防护容器重启后重新核验同一安装。Policy 的持久化和保护生效分别查询，只有当前实例和期望策略 revision 对应的 Binding 达到 `READY` 才表示执行端确认安装。
 
 主机重启恢复时，当前 boot ID 与保存实例不同即证明旧实例已退出；首次扫描前经 PAP
 持久化其 Binding 删除意图，不受 PID metadata 读取失败影响。相同 boot 的实例继续遵循

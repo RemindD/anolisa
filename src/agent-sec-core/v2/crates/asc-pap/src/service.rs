@@ -523,6 +523,68 @@ where
             .collect()
     }
 
+    fn validate_container_target(&self, selector: &ScopeSelector) -> Result<(), PapError> {
+        let configured = self
+            .discovery
+            .as_ref()
+            .ok_or(PapError::Unavailable)?
+            .configured_container()?;
+        if &configured != selector {
+            return Err(PapError::InvalidScope(ValidationError::new(
+                "selector",
+                "scope differs from the configured Kubernetes container",
+            )));
+        }
+        Ok(())
+    }
+
+    /// Atomically initialize one image policy and its explicitly authorized Kubernetes assignment.
+    /// A retained Policy head (including a deletion tombstone) makes bootstrap idempotent.
+    /// # Errors
+    /// Returns target validation, policy validation, or storage errors.
+    pub fn bootstrap_container_policy(
+        &self,
+        selector: &ScopeSelector,
+        name: &str,
+        template: &PolicySource,
+    ) -> Result<(), PapError> {
+        use sha2::{Digest, Sha224};
+        self.validate_container_target(selector)?;
+        let bytes = serde_json::to_vec(selector).map_err(|_| PapError::Persistence)?;
+        let key = Sha224::digest(bytes);
+        let policy_id =
+            ResourceId::new(format!("k8s-{key:x}")).map_err(|_| PapError::Persistence)?;
+        if self
+            .repository
+            .get_policy_revision_state(&policy_id)?
+            .is_some()
+        {
+            return Ok(());
+        }
+        validate_policy_name(name).map_err(|e| PapError::InvalidPolicyName(e.into()))?;
+        validate_authored_source(template)?;
+        let policy = PreparedPolicy {
+            policy_id,
+            policy_name: name.into(),
+            revision: Revision::new(1).map_err(|_| PapError::Persistence)?,
+            template: template.clone(),
+            deployment: None,
+            credential_bindings: Vec::new(),
+        };
+        crate::validate_container_policy(&policy)?;
+        let scope = PreparedScope {
+            scope_id: ResourceId::new(format!("pod-{key:x}")).map_err(|_| PapError::Persistence)?,
+            selector: selector.clone(),
+            owner_uid: None,
+            status: asc_policy_types::scope::ScopeStatus::Active,
+            policy_snapshots: vec![policy],
+        };
+        crate::validate_scope_assignment(&scope)?;
+        self.repository.bootstrap_container_policy(&scope)?;
+        self.notify_policy_change();
+        Ok(())
+    }
+
     /// Creates an immutable assignment with optional credential process owner attribution.
     /// # Errors
     /// Rejects invalid snapshots, owner constraints or unavailable execution before persistence.
@@ -540,6 +602,16 @@ where
                 "selector",
                 "cgroup assignments are not supported",
             )));
+        }
+        if matches!(selector, ScopeSelector::KubernetesContainerCgroup { .. }) {
+            self.validate_container_target(selector)?;
+            for reference in policies {
+                crate::validate_container_policy(
+                    &self
+                        .repository
+                        .get_policy(&reference.policy_id, reference.policy_revision)?,
+                )?;
+            }
         }
         let snapshots = self.manual_scope_snapshots(policies)?;
         let candidate = PreparedScope {
@@ -816,6 +888,28 @@ where
     /// A retired credential keeps its tombstone, so restoration must not reject
     /// the Scope: independent file Policies still need their discovery worker.
     fn recover_active_scope(&self, scope: &PreparedScope) -> Result<(), PapError> {
+        if matches!(
+            scope.selector,
+            ScopeSelector::KubernetesContainerCgroup { .. }
+        ) {
+            // This repository is private to one osharness. A new deployment selection
+            // withdraws the old assignment, leaving its receipts responsible for cleanup.
+            let configured = self
+                .discovery
+                .as_ref()
+                .ok_or(PapError::Unavailable)?
+                .configured_container()?;
+            if configured != scope.selector {
+                if let Some(retiring) = self.repository.begin_scope_delete(&scope.scope_id)? {
+                    self.complete_scope_deletion(&retiring, true)?;
+                }
+                return Ok(());
+            }
+            self.notify_all(
+                self.repository
+                    .recheck_container_bindings(&scope.scope_id)?,
+            )?;
+        }
         if scope.uses_credentials() {
             let execution = self.execution.as_ref().ok_or(PapError::Unavailable)?;
             execution.validate(scope)?;
@@ -1252,6 +1346,17 @@ where
 impl<R: PapRepository> crate::ScopeBindingSink for PapService<R> {
     fn automatic_scope_generation(&self, id: &ResourceId) -> Result<Option<u64>, PapError> {
         self.repository.automatic_scope_generation(id)
+    }
+    fn sync_container_instance(
+        &self,
+        id: &ResourceId,
+        instance: Option<&asc_policy_types::binding::ContainerIdentity>,
+        generation: Option<u64>,
+    ) -> Result<(), PapError> {
+        self.notify_all(
+            self.repository
+                .sync_container_instance(id, instance, generation)?,
+        )
     }
     fn sync_observed_instances(
         &self,

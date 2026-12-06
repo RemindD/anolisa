@@ -523,9 +523,45 @@ and withdrawals drive reconciliation.
 Discovery submits complete
 known instance sets to PAP, which deduplicates and writes real Binding intents.
 Unreadable processes remain selected; only confirmed exit or mismatch retires them.
-Each Binding contains one Policy snapshot plus Scope provenance and a process
-identity, not a copy of all the Scope's policies. Boot ID, PID namespace, PID and
-start time remain fixed through retries; the Client rechecks them before target I/O.
+Each Binding contains one Policy snapshot, its Scope and its concrete subject.
+Process Bindings pin the boot ID, PID namespace, PID and start time through retries.
+
+### Kubernetes whole-container file policies
+
+Set `AGENT_SEC_SCOPE_KIND=kubernetes_container_cgroup` in the trusted osharness
+container. Inject `POD_UID`, `POD_NAME` and `POD_NAMESPACE` from the Downward API and
+set `AGENT_CONTAINER_NAME` to the regular business container. `OSHARNESS_CONTAINER_NAME`
+defaults to `osharness`. Keep the service account token and CA in the standard
+projection in osharness. Its Role needs `get` and `watch` on `pods` with
+`resourceNames` limited to the actual Pod name. Both containers can use separate
+PID namespaces. Host and process Scopes continue using procfs.
+
+Ship a JSON `policy.templates.create` payload at `/etc/agent-sec/container-file-policy.json`
+or specify an absolute image path in `AGENT_SEC_CONTAINER_POLICY_FILE`. The daemon
+atomically imports the file and creates a Scope when it first sees this Pod UID and
+container name. The payload must contain file rules applicable to the entire container.
+Edit or delete that Policy through the normal authorized Policy API. Its current
+revision or deletion tombstone takes precedence when osharness restarts. A new Pod
+UID selects a new Scope. Keep the database private to this deployment.
+
+On x86-64 ACS Lifsea 5.10, build the memory-controller discovery helper with
+`make -C apps/asc-daemon/cgroup` and stage it with
+`make -C apps/asc-daemon/cgroup install DESTDIR=/path/to/image-root`. The build
+uses clang with the BPF target, libbpf headers and pkg-config. The image needs
+the resulting executable, BPF object and runtime libbpf. Discovery requires
+kernel BTF, raw tracepoints, mmap-able BPF array maps and direct containerd
+children under the Pod memory cgroup. Discovery supports up to 64 direct children.
+Load with `BPF` and `PERFMON`. On Lifsea with a low locked-memory limit, also
+grant `SYS_RESOURCE` to raise it. The helper drops its capabilities after attach.
+For a platform-provided read-only cgroup v2 view, set `AGENT_SEC_POD_CGROUP_DIR`
+to the exact Pod or QoS directory and retain its original basename.
+
+A running target can be discovered before Pod readiness. GET and watch wake the
+worker, and periodic reads retry incomplete kernel observations. Query the Binding
+for the current container ID and policy revision. Only `READY` records an
+acknowledged deployment. AgentSight must interpret the cgroup ID in the same
+kernel hierarchy and enforce file rules in the workload's mount view. Verify
+BPF-LSM hook execution on the running kernel separately from discovery.
 
 ## Scope deletion and Binding lifecycle
 

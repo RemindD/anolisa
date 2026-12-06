@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: GPL-2.0
+#include "vmlinux_x86.h"
+#include <bpf/bpf_core_read.h>
+#include <bpf/bpf_helpers.h>
+#include "snapshot.h"
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 1);
+    __type(key, struct owner);
+    __type(value, __u32);
+} owner SEC(".maps");
+
+// A private FD, never pinned. The reader needs no bpf() calls after mmap.
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __uint(map_flags, BPF_F_MMAPABLE);
+    __type(key, __u32);
+    __type(value, struct observation);
+} observation SEC(".maps");
+
+SEC("raw_tp/sys_enter")
+int snapshot(struct bpf_raw_tracepoint_args *args)
+{
+    // x86_64 getpgid. The trusted caller issues this synchronously for each query.
+    if (args->args[1] != 121)
+        return 0;
+    struct task_struct *task = (void *)bpf_get_current_task();
+    unsigned int index = bpf_core_enum_value(enum cgroup_subsys_id, memory_cgrp_id);
+    struct css_set *groups = BPF_CORE_READ(task, cgroups);
+    struct cgroup_subsys_state *self = 0;
+    if (!groups || index >= 64 || bpf_core_read(&self, sizeof(self), &groups->subsys[index]) || !self)
+        return 0;
+    struct kernfs_node *own = BPF_CORE_READ(self, cgroup, kn);
+    struct kernfs_node *parent = BPF_CORE_READ(own, parent);
+    struct owner tag = {};
+    if (!own || !parent ||
+        bpf_probe_read_kernel_str(tag.pod, sizeof(tag.pod), BPF_CORE_READ(parent, name)) <= 0 ||
+        bpf_probe_read_kernel_str(tag.container, sizeof(tag.container), BPF_CORE_READ(own, name)) != CGROUP_ID_LEN + 1 ||
+        !bpf_map_lookup_elem(&owner, &tag))
+        return 0;
+    struct cgroup_subsys_state *pod = BPF_CORE_READ(self, parent);
+    if (!pod || BPF_CORE_READ(pod, cgroup, kn) != parent)
+        return 0;
+    __u32 zero = 0;
+    struct observation *out = bpf_map_lookup_elem(&observation, &zero);
+    if (!out)
+        return 0;
+    out->state = SNAPSHOT_INCOMPLETE;
+    struct list_head *head = (void *)((char *)pod + bpf_core_field_offset(struct cgroup_subsys_state, children));
+    struct list_head *cursor = BPF_CORE_READ(head, next);
+    __u64 found = 0;
+    for (int i = 0; i < MAX_POD_CHILDREN && cursor && cursor != head; i++) {
+        struct cgroup_subsys_state *child = (void *)((char *)cursor - bpf_core_field_offset(struct cgroup_subsys_state, sibling));
+        cursor = BPF_CORE_READ(cursor, next);
+        struct kernfs_node *node = BPF_CORE_READ(child, cgroup, kn);
+        if (!node || BPF_CORE_READ(child, parent) != pod || BPF_CORE_READ(node, parent) != parent)
+            return 0;
+        char leaf[CGROUP_ID_LEN + 2] = {};
+        int len = bpf_probe_read_kernel_str(leaf, sizeof(leaf), BPF_CORE_READ(node, name));
+        if (len <= 0)
+            return 0;
+        if (len != CGROUP_ID_LEN + 1)
+            continue;
+        int matches = 1;
+        for (int j = 0; j < CGROUP_ID_LEN; j++) {
+            if (leaf[j] != out->target[j]) {
+                matches = 0;
+                break;
+            }
+        }
+        if (matches) {
+            if (found || bpf_core_read(&found, sizeof(found), &node->id) || found <= 1)
+                return 0;
+        }
+    }
+    if (cursor == head) {
+        out->id = found;
+        out->state = SNAPSHOT_COMPLETE;
+    } else if (cursor) {
+        out->state = SNAPSHOT_TRUNCATED;
+    }
+    return 0;
+}
+char LICENSE[] SEC("license") = "GPL";

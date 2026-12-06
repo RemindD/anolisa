@@ -78,7 +78,12 @@ fn complete_binding_translates_to_the_frozen_agentsight_output() {
         decoded_plan.scope,
         AgentSightScopePlan::ProcessTree {
             root_pid: 4242,
-            process: complete_binding_fixture().scope.process
+            process: complete_binding_fixture()
+                .scope
+                .instance
+                .process()
+                .unwrap()
+                .clone()
         }
     );
     assert_eq!(plan.format, AGENTSIGHT_BINDING_PLAN_FORMAT);
@@ -106,7 +111,7 @@ fn source_preserves_assignment_and_pinned_instance() {
     assert!(value["source"].get("scopeRevision").is_none());
     assert_eq!(
         value["scope"]["process"],
-        serde_json::to_value(&binding.scope.process).unwrap()
+        serde_json::to_value(binding.scope.instance.process().unwrap()).unwrap()
     );
 }
 

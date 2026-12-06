@@ -482,7 +482,10 @@ fn scheduling_failure_write_error_does_not_claim_terminal_state() {
         let process = serde_json::from_str::<PreparedBinding>(COMPLETE_BINDING)
             .unwrap()
             .scope
-            .process;
+            .instance
+            .process()
+            .unwrap()
+            .clone();
         let error = asc_pap::ScopeBindingSink::sync_instances(&pap, &scope.scope_id, &[process])
             .unwrap_err();
         let PapError::SchedulingRejected { id, .. } = error else {
@@ -1285,7 +1288,10 @@ fn active_recovery_failure_preserves_authority_and_explicit_retry_restores_befor
         let instance = serde_json::from_str::<PreparedBinding>(COMPLETE_BINDING)
             .unwrap()
             .scope
-            .process;
+            .instance
+            .process()
+            .unwrap()
+            .clone();
         pap.sync_instances(&scope.scope_id, &[instance]).unwrap();
         let binding = pap.list_bindings(10, 0).unwrap().items.remove(0);
         repo.transition(&binding.spec.binding_id, BindingStatus::Applying);
@@ -1358,7 +1364,10 @@ fn file_recovery_reports_discovery_failure_without_changing_file_retry_behavior(
     let instance = serde_json::from_str::<PreparedBinding>(COMPLETE_BINDING)
         .unwrap()
         .scope
-        .process;
+        .instance
+        .process()
+        .unwrap()
+        .clone();
     pap.sync_instances(&scope.scope_id, &[instance]).unwrap();
     let binding = pap.list_bindings(10, 0).unwrap().items.remove(0);
     repo.transition(&binding.spec.binding_id, BindingStatus::Applying);
@@ -1395,7 +1404,10 @@ fn deleting_credential_scope_survives_last_binding_cleanup_until_durable_executi
     let instance = serde_json::from_str::<PreparedBinding>(COMPLETE_BINDING)
         .unwrap()
         .scope
-        .process;
+        .instance
+        .process()
+        .unwrap()
+        .clone();
     pap.sync_instances(&scope.scope_id, &[instance]).unwrap();
     let binding = pap.list_bindings(10, 0).unwrap().items.remove(0);
     assert!(!pap.delete_scope(&scope.scope_id).unwrap().completed);
@@ -1474,7 +1486,10 @@ fn assignment_snapshots_survive_policy_update_delete_and_later_discovery() {
     let instance = serde_json::from_str::<PreparedBinding>(COMPLETE_BINDING)
         .unwrap()
         .scope
-        .process;
+        .instance
+        .process()
+        .unwrap()
+        .clone();
     pap.sync_instances(&scope.scope_id, std::slice::from_ref(&instance))
         .unwrap();
     pap.sync_instances(&scope.scope_id, std::slice::from_ref(&instance))
@@ -1482,7 +1497,10 @@ fn assignment_snapshots_survive_policy_update_delete_and_later_discovery() {
     let bindings = pap.list_bindings(10, 0).unwrap();
     assert_eq!(bindings.total, 1);
     assert_eq!(bindings.items[0].spec.policy, original);
-    assert_eq!(bindings.items[0].spec.scope.process, instance);
+    assert_eq!(
+        bindings.items[0].spec.scope.instance.process().unwrap(),
+        &instance
+    );
     let wire = serde_json::to_value(&scope).unwrap();
     assert!(wire.get("revision").is_none());
     assert!(wire.get("ownerUid").is_none());
@@ -1503,7 +1521,10 @@ fn request_policy_resolution_does_not_rewrite_existing_scope_or_binding() {
     let instance = serde_json::from_str::<PreparedBinding>(COMPLETE_BINDING)
         .unwrap()
         .scope
-        .process;
+        .instance
+        .process()
+        .unwrap()
+        .clone();
     pap.sync_instances(&scope.scope_id, std::slice::from_ref(&instance))
         .unwrap();
     let before = pap.list_bindings(10, 0).unwrap();
@@ -1624,7 +1645,10 @@ fn deleting_scope_fences_discovery_and_retains_failures_until_explicit_retry() {
     let instance = serde_json::from_str::<PreparedBinding>(COMPLETE_BINDING)
         .unwrap()
         .scope
-        .process;
+        .instance
+        .process()
+        .unwrap()
+        .clone();
     for scope in [&scope, &other] {
         pap.sync_instances(&scope.scope_id, std::slice::from_ref(&instance))
             .unwrap();
@@ -1691,7 +1715,10 @@ fn instance_reuse_retires_old_binding_and_creates_distinct_identity() {
     let mut instance = serde_json::from_str::<PreparedBinding>(COMPLETE_BINDING)
         .unwrap()
         .scope
-        .process;
+        .instance
+        .process()
+        .unwrap()
+        .clone();
     pap.sync_instances(&scope.scope_id, std::slice::from_ref(&instance))
         .unwrap();
     let first = pap.list_bindings(10, 0).unwrap().items.remove(0);
@@ -1709,7 +1736,7 @@ fn instance_reuse_retires_old_binding_and_creates_distinct_identity() {
         .iter()
         .find(|b| b.spec.binding_id != first.spec.binding_id)
         .unwrap();
-    assert_eq!(second.spec.scope.process, instance);
+    assert_eq!(second.spec.scope.instance.process().unwrap(), &instance);
     assert_eq!(second.status, BindingStatus::PendingApply);
 }
 

@@ -136,7 +136,9 @@ pub fn start_policy_reconciliation_with_gateway<
     });
     start_with_factories(
         repository,
-        Arc::new(AgentSightClientFactory::default()),
+        Arc::new(
+            AgentSightClientFactory::default().with_container_verifier(crate::kubernetes::verify),
+        ),
         Some(factory),
         FilePolicyBackend::AgentSight,
     )
@@ -162,7 +164,9 @@ pub fn start_policy_reconciliation_with_backend<
     });
     start_with_factories(
         repository,
-        Arc::new(AgentSightClientFactory::default()),
+        Arc::new(
+            AgentSightClientFactory::default().with_container_verifier(crate::kubernetes::verify),
+        ),
         Some(factory),
         backend,
     )
@@ -601,7 +605,7 @@ when {
             .unwrap();
         let processes: Vec<_> = (0..count)
             .map(|index| {
-                let mut process = spec.scope.process.clone();
+                let mut process = spec.scope.instance.process().unwrap().clone();
                 process.pid += index;
                 process
             })

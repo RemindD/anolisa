@@ -81,6 +81,9 @@ impl LuaLsmTranslator {
         if matches!(binding.scope.selector, ScopeSelector::CgroupId { .. }) {
             return reject("UNSUPPORTED_SCOPE_SELECTOR");
         }
+        let Some(process) = binding.scope.instance.process() else {
+            return reject("UNSUPPORTED_SCOPE_SELECTOR");
+        };
         let PolicySource::Cedar(source) = &binding.policy.template else {
             return reject("LUA_LSM_CEDAR_REQUIRED");
         };
@@ -113,7 +116,7 @@ impl LuaLsmTranslator {
         let mut plan = LuaLsmPlan {
             binding_id: binding.binding_id.clone(),
             binding_revision: binding.binding_revision,
-            process: binding.scope.process.clone(),
+            process: process.clone(),
             policy,
             patterns,
             source: String::new(),

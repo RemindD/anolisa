@@ -87,7 +87,10 @@ impl ScopeDiscoveryState {
             instances,
         } = seed;
         scope.validate().map_err(|_| "invalid scope assignment")?;
-        if matches!(scope.selector, ScopeSelector::CgroupId { .. }) {
+        if matches!(
+            scope.selector,
+            ScopeSelector::CgroupId { .. } | ScopeSelector::KubernetesContainerCgroup { .. }
+        ) {
             return Err("cgroup discovery is unsupported");
         }
         Ok(Self {
@@ -191,7 +194,8 @@ impl ScopeDiscoveryState {
                         }
                         selected
                     }
-                    ScopeSelector::CgroupId { .. } => false,
+                    ScopeSelector::CgroupId { .. }
+                    | ScopeSelector::KubernetesContainerCgroup { .. } => false,
                 };
 
                 self.checked.insert(

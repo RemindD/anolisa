@@ -24,6 +24,7 @@ use crate::{
 /// Registers the default PEP without reading credentials or contacting it.
 /// Each attempt receives its own Client, including a fresh token-file read.
 pub struct AgentSightClientFactory {
+    container_verifier: Option<super::ContainerVerifier>,
     base_url: String,
     token_file: std::path::PathBuf,
 }
@@ -38,10 +39,18 @@ impl Default for AgentSightClientFactory {
 }
 
 impl AgentSightClientFactory {
+    /// Attach a trusted Kubernetes identity resolver for the cgroup route.
+    #[must_use]
+    pub fn with_container_verifier(mut self, verifier: super::ContainerVerifier) -> Self {
+        self.container_verifier = Some(verifier);
+        self
+    }
+
     /// Retains configuration without reading credentials or contacting the PEP.
     pub fn new(base_url: impl Into<String>, token_file: impl Into<std::path::PathBuf>) -> Self {
         Self {
             base_url: base_url.into(),
+            container_verifier: None,
             token_file: token_file.into(),
         }
     }
@@ -50,7 +59,10 @@ impl AgentSightClientFactory {
 impl TargetDeploymentClientFactory for AgentSightClientFactory {
     fn open(&self) -> Result<Arc<dyn TargetDeploymentClient>, Failure> {
         AgentSightClient::new_with_token_file(&self.base_url, &self.token_file)
-            .map(|client| Arc::new(client) as Arc<dyn TargetDeploymentClient>)
+            .map(|mut client| {
+                client.container_verifier = self.container_verifier;
+                Arc::new(client) as Arc<dyn TargetDeploymentClient>
+            })
             .map_err(configuration_failure)
     }
 }
@@ -77,6 +89,11 @@ pub const DEFAULT_AGENTSIGHT_ROUTE: &str = "agentsight";
 const MAX_REQUEST_BYTES: usize = 2 * MAX_PLAN_BYTES;
 const MAX_PREPARED_BYTES: usize = 8 * MAX_REQUEST_BYTES + 4096;
 
+#[derive(Deserialize)]
+struct Listed {
+    bindings: Vec<serde_json::Value>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Cleanup {
@@ -91,7 +108,10 @@ struct Cleanup {
 struct PreparedRequest {
     schema_version: u16,
     boot_id: String,
-    pid_namespace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pid_namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    container: Option<asc_policy_types::binding::ContainerIdentity>,
     request: Vec<u8>,
     request_digest: String,
 }
@@ -160,7 +180,7 @@ impl<T, R> AgentSightClient<T, R> {
             .map_err(|_| rejected("AGENTSIGHT_INVALID_PREPARED"))?;
         let boot = Uuid::parse_str(&payload.boot_id)
             .map_err(|_| rejected("AGENTSIGHT_INVALID_PREPARED"))?;
-        if payload.schema_version != 2
+        if payload.schema_version != if payload.container.is_some() { 3 } else { 2 }
             || payload.request.len() > MAX_REQUEST_BYTES
             || payload.request_digest != digest(&payload.request)
             || boot.is_nil()
@@ -170,11 +190,26 @@ impl<T, R> AgentSightClient<T, R> {
         payload.boot_id = boot.to_string();
         let body: ApplyBindingRequest = serde_json::from_slice(&payload.request)
             .map_err(|_| rejected("AGENTSIGHT_INVALID_PREPARED"))?;
+        let target_matches = match (&payload.container, &payload.pid_namespace) {
+            (None, Some(namespace)) => {
+                !namespace.is_empty()
+                    && body.root_pid.is_some_and(|pid| pid > 0)
+                    && body.process_start_time.is_some_and(|start| start > 0)
+                    && body.cgroup_id.is_none()
+            }
+            (Some(container), None) => {
+                asc_policy_types::Validate::validate(container).is_ok()
+                    && container.boot_id == payload.boot_id
+                    && body.cgroup_id.as_ref() == Some(&container.cgroup_id.to_string())
+                    && body.root_pid.is_none()
+                    && body.process_start_time.is_none()
+            }
+            _ => false,
+        };
         // Round-trip validation rejects unknown/duplicate fields and noncanonical
         // encodings. Transmission still uses the exact saved bytes, not this value.
         if body.binding_id != id.to_string()
-            || body.root_pid <= 0
-            || body.process_start_time == 0
+            || !target_matches
             || body.policy_mode != "enforce"
             || !body.valid_policy()
             || body.session_id.is_some()
@@ -207,28 +242,41 @@ impl<T: AgentSightTransport, R: ProcessIdentityResolver> AgentSightClient<T, R> 
     ) -> Result<PreparedApply, AgentSightClientError> {
         let plan = decode_plan(plan)?;
         let boot_id = self.current_boot_id()?;
-        let start = self
-            .process_identity
-            .process_start_time(plan.root_pid)
-            .map_err(classify_process_identity_error)?;
-        let namespace = self
-            .process_identity
-            .pid_namespace(plan.root_pid)
-            .map_err(classify_process_identity_error)?;
-        if start != plan.process.start_time
-            || boot_id != plan.process.boot_id
-            || namespace != plan.process.pid_namespace
-        {
-            return Err(rejected("AGENTSIGHT_PROCESS_IDENTITY_CHANGED"));
-        }
-        let request = serde_json::to_vec(&plan.request(start))
+        let (namespace, container) = match &plan.scope {
+            super::AgentSightScopePlan::ProcessTree { root_pid, process } => {
+                let start = self
+                    .process_identity
+                    .process_start_time(*root_pid)
+                    .map_err(classify_process_identity_error)?;
+                let ns = self
+                    .process_identity
+                    .pid_namespace(*root_pid)
+                    .map_err(classify_process_identity_error)?;
+                if start != process.start_time
+                    || boot_id != process.boot_id
+                    || ns != process.pid_namespace
+                {
+                    return Err(rejected("AGENTSIGHT_PROCESS_IDENTITY_CHANGED"));
+                }
+                (Some(ns), None)
+            }
+            super::AgentSightScopePlan::Cgroup { instance } => {
+                if boot_id != instance.boot_id {
+                    return Err(rejected("AGENTSIGHT_BOOT_IDENTITY_CHANGED"));
+                }
+                self.verify_container(instance)?;
+                (None, Some(instance.clone()))
+            }
+        };
+        let request = serde_json::to_vec(&plan.request())
             .map_err(|_| rejected("AGENTSIGHT_REQUEST_SERIALIZATION_FAILED"))?;
         if request.len() > MAX_REQUEST_BYTES {
             return Err(rejected("AGENTSIGHT_REQUEST_TOO_LARGE"));
         }
         let payload = PreparedRequest {
-            schema_version: 2,
+            schema_version: if container.is_some() { 3 } else { 2 },
             pid_namespace: namespace,
+            container,
             boot_id,
             request_digest: digest(&request),
             request,
@@ -265,8 +313,8 @@ impl<T: AgentSightTransport, R: ProcessIdentityResolver> AgentSightClient<T, R> 
         report_one(&prepared.target, result)
     }
 
-    /// `AgentSight` replacement: validate new input, delete every old target, then
-    /// create the new one. Never roll back or lose confirmed partial deletions.
+    /// Replace a deployment and retain cleanup responsibility for each prior target.
+    /// Whole-container updates confirm the new installation before withdrawing the old one.
     pub fn update(&self, previous: &[TargetRef], prepared: &PreparedApply) -> DeploymentReport {
         let decoded = self.decode_prepared(prepared).and_then(|(payload, body)| {
             let targets = self.validate_targets(previous)?;
@@ -283,6 +331,15 @@ impl<T: AgentSightTransport, R: ProcessIdentityResolver> AgentSightClient<T, R> 
             Ok(value) => value,
             Err(error) => return report_one(&prepared.target, Err(error)),
         };
+        if payload.container.is_some() {
+            let mut report = report_one(&prepared.target, self.send_prepared(&payload, &body));
+            if report.error.is_none() {
+                let deleted = self.delete_validated_targets(&targets);
+                report.observations.extend(deleted.observations);
+                report.error = deleted.error;
+            }
+            return report;
+        }
         let mut report = self.delete_validated_targets(&targets);
         if report.error.is_some() {
             report.observations.push(Observation {
@@ -361,6 +418,18 @@ impl<T: AgentSightTransport, R: ProcessIdentityResolver> AgentSightClient<T, R> 
         Ok(id.to_string())
     }
 
+    fn verify_container(
+        &self,
+        c: &asc_policy_types::binding::ContainerIdentity,
+    ) -> Result<(), AgentSightClientError> {
+        let verify = self
+            .container_verifier
+            .ok_or_else(|| rejected("AGENTSIGHT_CGROUP_IDENTITY_UNSUPPORTED"))?;
+        if !verify(c).map_err(|_| retryable("AGENTSIGHT_CGROUP_IDENTITY_UNAVAILABLE"))? {
+            return Err(rejected("AGENTSIGHT_CGROUP_IDENTITY_CHANGED"));
+        }
+        Ok(())
+    }
     fn check_process(
         &self,
         payload: &PreparedRequest,
@@ -369,16 +438,22 @@ impl<T: AgentSightTransport, R: ProcessIdentityResolver> AgentSightClient<T, R> 
         if self.current_boot_id()? != payload.boot_id {
             return Err(rejected("AGENTSIGHT_BOOT_IDENTITY_CHANGED"));
         }
+        if let Some(c) = &payload.container {
+            return self.verify_container(c);
+        }
+        let pid = body
+            .root_pid
+            .ok_or_else(|| rejected("AGENTSIGHT_INVALID_PREPARED"))?;
         let start = self
             .process_identity
-            .process_start_time(body.root_pid)
+            .process_start_time(pid)
             .map_err(classify_process_identity_error)?;
-        if start != body.process_start_time
+        if Some(start) != body.process_start_time
             || self
                 .process_identity
-                .pid_namespace(body.root_pid)
+                .pid_namespace(pid)
                 .map_err(classify_process_identity_error)?
-                != payload.pid_namespace
+                != payload.pid_namespace.as_deref().unwrap_or_default()
         {
             return Err(rejected("AGENTSIGHT_PROCESS_IDENTITY_CHANGED"));
         }
@@ -402,7 +477,38 @@ impl<T: AgentSightTransport, R: ProcessIdentityResolver> AgentSightClient<T, R> 
         // Health checks and old-target deletion can take time; revalidate after
         // those operations without ever replacing the saved request identity.
         self.check_process(payload, body)?;
-        self.post_request(body, payload.request.clone())
+        if payload.container.is_some() {
+            let response = self.send(&super::AgentSightHttpRequest {
+                method: super::AgentSightHttpMethod::Get,
+                path: super::ENFORCEMENT_BINDINGS_PATH.into(),
+                body: None,
+            })?;
+            if response.status != 200 {
+                return Err(super::classify_http_error(response.status, &response.body));
+            }
+            let listed: Listed = serde_json::from_slice(&response.body)
+                .map_err(|_| retryable("AGENTSIGHT_INVALID_BINDING_LIST"))?;
+            let mut matching = listed.bindings.into_iter().filter(|v| {
+                v.pointer("/request/binding_id").and_then(|id| id.as_str())
+                    == Some(body.binding_id.as_str())
+            });
+            if let Some(value) = matching.next() {
+                if matching.next().is_some() {
+                    return Err(rejected("AGENTSIGHT_BINDING_CONFLICT"));
+                }
+                let receipt = serde_json::from_value(value)
+                    .map_err(|_| retryable("AGENTSIGHT_INVALID_APPLY_RESPONSE"))?;
+                let result = Self::confirmed(body, &receipt)?;
+                self.check_process(payload, body)?;
+                return Ok(result);
+            }
+            self.check_process(payload, body)?;
+        }
+        let result = self.post_request(body, payload.request.clone())?;
+        if payload.container.is_some() {
+            self.check_process(payload, body)?;
+        }
+        Ok(result)
     }
 }
 

@@ -90,7 +90,7 @@ impl GatewayService {
                 && binding.policy.deployment.is_some();
         let matches_scope = binding.scope.scope_id == scope.scope_id
             && binding.scope.selector == scope.selector
-            && binding.scope.process == attachment.process
+            && binding.scope.instance.process() == Some(&attachment.process)
             && scope.policy_snapshots.iter().any(|policy| {
                 policy.uses_credentials()
                     && (*policy == binding.policy
@@ -776,7 +776,7 @@ impl GatewayService {
         };
         if spec.scope.scope_id != scope.scope_id
             || spec.scope.selector != scope.selector
-            || spec.scope.process != attachment.process
+            || spec.scope.instance.process() != Some(&attachment.process)
         {
             return Err(conflict());
         }
@@ -1253,7 +1253,12 @@ fn cleanup_of(binding: &PreparedBinding) -> Result<Cleanup, GatewayError> {
     Ok(Cleanup {
         scope_id: ScopeId::new(binding.scope.scope_id.as_str())?,
         binding_id: binding.binding_id.clone(),
-        process: binding.scope.process.clone(),
+        process: binding
+            .scope
+            .instance
+            .process()
+            .ok_or_else(|| GatewayError::invalid("process scope required"))?
+            .clone(),
     })
 }
 fn target_of(cleanup: &Cleanup) -> Result<TargetRef, GatewayError> {

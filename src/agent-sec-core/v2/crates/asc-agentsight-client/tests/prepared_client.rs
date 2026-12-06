@@ -492,3 +492,139 @@ fn failed_update_preflight_does_not_remove_old_enforcement() {
     );
     wire.consumed();
 }
+
+fn container_plan() -> asc_policy_types::target::TargetBindingPlan {
+    let mut plan = plan(7);
+    let mut json: Value = serde_json::from_slice(&plan.content).unwrap();
+    json["schemaVersion"] = json!(3);
+    json["scope"] = json!({"kind":"cgroup","instance":{"containerId":format!("containerd://{}","e".repeat(64)),
+        "podUid":BOOT_ID,"bootId":BOOT_ID,"containerName":"agent","hierarchy":"memory_v1","cgroupId":u64::MAX}});
+    plan.content = serde_json::to_vec(&json).unwrap();
+    plan
+}
+
+#[test]
+fn file_policy_is_identical_on_the_wire_for_process_and_container_targets() {
+    let client = AgentSightClient::with_dependencies(Wire::new([]), Identity::default())
+        .with_container_verifier(|_| Ok(true));
+    let mut policy: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/clients/agentsight/file-protection-v1.json"
+    ))
+    .unwrap();
+    policy["targets"][0]["protections"]["read"] = json!(true);
+    let prepare = |mut plan: asc_policy_types::target::TargetBindingPlan| {
+        let mut value: Value = serde_json::from_slice(&plan.content).unwrap();
+        value["policy"] = json!({
+            "mediaType": asc_agentsight_protocol::FILE_PROTECTION_POLICY_MEDIA_TYPE,
+            "content": policy.to_string()
+        });
+        plan.content = serde_json::to_vec(&value).unwrap();
+        let prepared = client.prepare_apply(&plan).unwrap();
+        let envelope: Value = serde_json::from_slice(&prepared.content).unwrap();
+        let request: Vec<u8> = serde_json::from_value(envelope["request"].clone()).unwrap();
+        serde_json::from_slice::<serde_json::Map<String, Value>>(&request).unwrap()
+    };
+    let mut process = prepare(plan(7));
+    let mut container = prepare(container_plan());
+    assert!(process.remove("root_pid").is_some());
+    assert!(process.remove("process_start_time").is_some());
+    assert_eq!(
+        container.remove("cgroup_id"),
+        Some(json!(u64::MAX.to_string()))
+    );
+    assert_eq!(process["file_protection_policy"], policy);
+    assert_eq!(container, process);
+}
+
+#[test]
+fn container_apply_fences_replay_checks_receipt_and_preserves_previous_on_failure() {
+    let plan = container_plan();
+    let permit = |_: &asc_policy_types::binding::ContainerIdentity| Ok(true);
+    let client = AgentSightClient::with_dependencies(Wire::new([]), Identity::default())
+        .with_container_verifier(permit);
+    let prepared = client.prepare_apply(&plan).unwrap();
+    let envelope: Value = serde_json::from_slice(&prepared.content).unwrap();
+    let bytes: Vec<u8> = serde_json::from_value(envelope["request"].clone()).unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["cgroup_id"], u64::MAX.to_string());
+    for key in [
+        "root_pid",
+        "process_start_time",
+        "container_id",
+        "hierarchy",
+    ] {
+        assert!(body.get(key).is_none());
+    }
+    let changed = AgentSightClient::with_dependencies(Wire::new([]), Identity::default())
+        .with_container_verifier(|_| Ok(false));
+    assert_eq!(
+        changed.create(&prepared).error.unwrap().code,
+        "AGENTSIGHT_CGROUP_IDENTITY_CHANGED"
+    );
+    let reply = |v: &Value| Ok(response(200, &serde_json::to_vec(v).unwrap()));
+    let receipt = json!({"request":body,"domain_id":1,"state":"enforced"});
+    let list = json!({"bindings":[receipt]});
+    let wire = Wire::new([Ok(response(200, HEALTH)), reply(&list)]);
+    let recovered = AgentSightClient::with_dependencies(wire.clone(), Identity::default())
+        .with_container_verifier(permit);
+    assert!(recovered.create(&prepared).error.is_none());
+    assert!(
+        wire.requests()
+            .iter()
+            .all(|r| r.method == AgentSightHttpMethod::Get)
+    );
+    let mut wrong = receipt.clone();
+    wrong["request"]["policy_revision"] = json!("999");
+    for (ack, code) in [
+        (wrong, "AGENTSIGHT_APPLY_RESPONSE_MISMATCH"),
+        (
+            json!({"request":body,"state":"degraded","domain_id":1}),
+            "AGENTSIGHT_DEPLOYMENT_NOT_READY",
+        ),
+    ] {
+        let wire = Wire::new([
+            Ok(response(200, HEALTH)),
+            reply(&json!({"bindings":[]})),
+            reply(&ack),
+        ]);
+        let client = AgentSightClient::with_dependencies(wire.clone(), Identity::default())
+            .with_container_verifier(permit);
+        assert_eq!(
+            client
+                .update(&[common::prepared(8).target], &prepared)
+                .error
+                .unwrap()
+                .code,
+            code
+        );
+        assert!(
+            !wire
+                .requests()
+                .iter()
+                .any(|r| r.method == AgentSightHttpMethod::Delete)
+        );
+    }
+    for (apply_response, expected_error) in [
+        (reply(&receipt), None),
+        (Ok(response(422, b"")), Some("AGENTSIGHT_HTTP_422")),
+    ] {
+        let wire = Wire::new([
+            Ok(response(200, HEALTH)),
+            reply(&json!({"bindings":[]})),
+            apply_response,
+        ]);
+        let client = AgentSightClient::with_dependencies(wire.clone(), Identity::default())
+            .with_container_verifier(permit);
+        let report = client.create(&prepared);
+        assert_eq!(
+            report.error.as_ref().map(|error| error.code.as_str()),
+            expected_error
+        );
+        let requests = wire.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].method, AgentSightHttpMethod::Post);
+        assert_eq!(requests[2].path, ENFORCEMENT_BINDINGS_PATH);
+        assert_eq!(requests[2].body.as_deref(), Some(bytes.as_slice()));
+        wire.consumed();
+    }
+}

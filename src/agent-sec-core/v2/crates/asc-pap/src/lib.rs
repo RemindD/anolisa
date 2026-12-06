@@ -93,6 +93,35 @@ pub fn validate_policy_snapshot(
     Ok(())
 }
 
+/// Validate explicit whole-container assignment without broadening process or UID predicates.
+/// # Errors
+/// Rejects policies with a narrower principal or a non-file operation.
+pub fn validate_container_policy(
+    policy: &asc_policy_types::policy::PreparedPolicy,
+) -> Result<(), PapError> {
+    use asc_policy_types::authoring::{Category, PolicySource};
+    let eligible = match &policy.template {
+        PolicySource::SecCore(source) => source.rules.iter().all(|r| r.category == Category::File),
+        PolicySource::Cedar(source) => asc_policy_cedar::deployment::statements(source)?
+            .iter()
+            .all(|s| {
+                s.manual_assignment()
+                    && s.bare_principal()
+                    && s.may_match(&["file.read", "file.write", "file.exec"], "SecCore::File")
+                    && !s.may_match(&["network.send"], "SecCore::HttpEndpoint")
+            }),
+    };
+    if !eligible || policy.uses_credentials() || policy.deployment.is_some() {
+        return Err(PapError::InvalidScope(
+            asc_policy_types::ValidationError::new(
+                "policyTemplates",
+                "explicit container target requires unqualified file rules",
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Pin the bare statements that an operator can assign to a process Scope.
 ///
 /// # Errors
@@ -264,6 +293,13 @@ pub trait ScopeExecution: Send + Sync {
 
 /// Lifecycle of Scope-owned instance discovery.
 pub trait ScopeDiscovery: Send + Sync {
+    /// Returns the container selected by the trusted deployment configuration.
+    /// # Errors
+    /// Returns an error for a missing or unsupported configuration.
+    fn configured_container(&self) -> Result<asc_policy_types::scope::ScopeSelector, PapError> {
+        Err(PapError::Unavailable)
+    }
+
     /// Starts one worker from the stored assignment. On error no worker may remain.
     /// # Errors
     /// Rejects unavailable discovery or exhausted job capacity.
@@ -284,6 +320,18 @@ pub trait ScopeBindingSink: Send + Sync {
         _id: &asc_foundation_types::ResourceId,
     ) -> Result<Option<u64>, PapError> {
         Ok(None)
+    }
+
+    /// Admits a verified Kubernetes instance, or a confirmed absence.
+    /// # Errors
+    /// Returns a conflict for a stale generation or incompatible scope.
+    fn sync_container_instance(
+        &self,
+        _id: &asc_foundation_types::ResourceId,
+        _instance: Option<&asc_policy_types::binding::ContainerIdentity>,
+        _generation: Option<u64>,
+    ) -> Result<(), PapError> {
+        Err(PapError::Unavailable)
     }
 
     /// Current-round owner observations, keyed by pinned process identity.
