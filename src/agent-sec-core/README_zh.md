@@ -637,6 +637,26 @@ make python-code-pretty
 make help
 ```
 
+### V2 daemon RSS 实验
+
+在使用 4 KiB 内存页的 x86-64 Linux 上，以普通用户身份从 `src/agent-sec-core`
+目录运行。需要允许创建用户、挂载、PID 和网络命名空间，安装 `ip`、Python 3.11、
+带 Callgrind 和 `vgdb` 的 Valgrind，并允许 `perf` 记录 `page-faults:u`。
+可用 `PERF` 指定可执行文件路径。实测构建环境使用 Rust 1.93.1 和
+`llvm-tools-preview` 组件、C 编译器、GNU binutils 和 glibc 静态库。
+
+```bash
+run=$(mktemp -d)
+bash tools/daemon-rss/build.sh "$run/daemon"
+bash tools/daemon-rss/run.sh "$run/daemon/agent-sec-daemon" verify read 100 "$run/check"
+```
+
+构建脚本在本地采集策略写入和 reconcile 期间的访问数据，使用模拟的 AgentSight，
+将常用代码和数据集中排列在静态 PIE 中。默认构建和打包流程保持不变。
+更新 glibc 后需重新构建实验二进制。可选的第二条命令针对四个进程测量启动、
+首次和最后一次策略生效时的内存，从 `/proc/<pid>/smaps` 的 RSS 中扣除堆和
+可识别的 glibc arena 驻留页，估算非堆 RSS。结果会随负载和工具链变化。
+
 ## 许可证
 
 Apache License 2.0 — 详见 [LICENSE](../../LICENSE)。

@@ -692,6 +692,29 @@ make python-code-pretty
 make help
 ```
 
+### V2 daemon RSS experiment
+
+Run from `src/agent-sec-core` as an unprivileged user on x86-64 Linux with
+4 KiB pages. The experiment needs user, mount, PID and network namespaces,
+`ip`, Python 3.11, Valgrind with Callgrind and `vgdb`, and permission to
+record `page-faults:u` with `perf`. Set `PERF` to the executable path if
+needed. The tested build uses Rust 1.93.1 with `llvm-tools-preview`, a C
+compiler, GNU binutils and static glibc archives.
+
+```bash
+run=$(mktemp -d)
+bash tools/daemon-rss/build.sh "$run/daemon"
+bash tools/daemon-rss/run.sh "$run/daemon/agent-sec-daemon" verify read 100 "$run/check"
+```
+
+The build profiles local policy writes and reconciliation against a mock
+AgentSight, then groups frequently accessed code and data in a static PIE.
+It leaves the default build and packaging unchanged. Rebuild the experimental
+binary after glibc updates. The optional second command measures startup and
+the first and last revisions against four processes. It estimates non-heap
+RSS by subtracting resident heap and recognized glibc arena pages from
+`/proc/<pid>/smaps`. Results depend on the workload and toolchain.
+
 ## License
 
 Apache License 2.0 — see [LICENSE](../../LICENSE) for details.
