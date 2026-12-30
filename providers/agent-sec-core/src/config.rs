@@ -19,11 +19,30 @@ pub(super) struct Config {
     #[serde(default)]
     pub(super) prompt: Option<Prompt>,
     pub(super) pii: Option<Pii>,
+    pub(super) violation_diagnostic: Option<ViolationDiagnostic>,
     pub(super) bash_sandbox: Option<Vec<String>>,
     #[serde(default)]
     pub(super) bash_sandbox_approval: bool,
     pub(super) session: Option<Session>,
     pub(super) session_dir: Option<SessionDir>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ViolationDiagnostic {
+    pub(super) socket: std::path::PathBuf,
+}
+
+impl ViolationDiagnostic {
+    fn valid(&self) -> bool {
+        cfg!(target_os = "linux")
+            && self.socket.is_absolute()
+            && self
+                .socket
+                .file_name()
+                .is_some_and(|name| name == "file-denial.sock")
+            && !self.socket.as_os_str().as_encoded_bytes().contains(&0)
+    }
 }
 
 #[derive(Deserialize)]
@@ -133,6 +152,7 @@ impl Config {
                 && !config.skill
                 && config.prompt.is_none()
                 && config.pii.is_none()
+                && config.violation_diagnostic.is_none()
                 && config.bash_sandbox.is_none()
                 && config.session.is_none()
                 && config.session_dir.is_none()
@@ -143,6 +163,10 @@ impl Config {
                     || s.registry_path.as_os_str().as_encoded_bytes().contains(&0)
             })
             || config.tools.len() > 128
+            || config
+                .violation_diagnostic
+                .as_ref()
+                .is_some_and(|diagnostic| !diagnostic.valid())
             || config.pii.as_ref().is_some_and(|pii| {
                 pii.output_exempt_tools.len() > 128
                     || pii.output_exempt_url_hosts.len() > 128

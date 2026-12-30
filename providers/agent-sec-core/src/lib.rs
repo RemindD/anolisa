@@ -13,6 +13,8 @@ mod skill;
 mod startup;
 mod tool_pii;
 mod trace_context;
+#[cfg(target_os = "linux")]
+mod violations;
 
 #[cfg(test)]
 #[path = "../tests/support/session_dir.rs"]
@@ -171,15 +173,18 @@ fn dispatch(
 ) -> Result<serde_json::Map<String, Value>, &'static str> {
     let value = request.as_value();
     if value["method"] == "describe" {
-        let guard = json!({"name":"check_session_dir", "events":["tool.before"], "effects":["observe","block"]});
+        let mut operations = vec![
+            json!({"name":"check_session_dir", "events":["tool.before"], "effects":["observe","block"]}),
+            #[cfg(target_os = "linux")]
+            json!({"name":"inject_violation_reason","events":["tool.after"],"effects":["observe","replace_result"]}),
+        ];
         if socket.as_os_str().is_empty() {
             return Ok(serde_json::Map::from_iter([(
                 "operations".into(),
-                json!([guard]),
+                Value::Array(operations),
             )]));
         }
-        let mut operations = vec![
-            guard,
+        operations.extend([
             json!({"name":"scan_code", "events":["tool.before"], "effects":["observe","block"]}),
             json!({"name":"observe_tool", "events":["tool.after"], "effects":["observe"]}),
             json!({"name":"scan_prompt", "events":["input.submit"], "effects":["observe","block"]}),
@@ -188,7 +193,7 @@ fn dispatch(
             json!({"name":"scan_tool_output", "events":["tool.after"], "effects":["observe","replace_result"]}),
             json!({"name":"check_final_tool_output", "events":["security.violation"], "effects":["observe","block"]}),
             json!({"name":"bind_session","events":["session.start","session.end"],"effects":["observe"]}),
-        ];
+        ]);
         if !matches!(transport, Transport::Daemon) || !cli.as_os_str().is_empty() {
             operations.insert(
                 0,
@@ -212,8 +217,30 @@ fn dispatch(
     if config.bash_sandbox.is_some() && cli.as_os_str().is_empty() {
         return Err("cli_path_required");
     }
+    if config
+        .violation_diagnostic
+        .as_ref()
+        .is_some_and(|diagnostic| diagnostic.socket == socket)
+    {
+        return Err("invalid_config");
+    }
     if value["method"] == "validate_config" {
         return Ok(serde_json::Map::new());
+    }
+    // Violation queries use only their dedicated endpoint, even when a
+    // management transport with a startup barrier is configured.
+    #[cfg(target_os = "linux")]
+    if value["operation"] == "inject_violation_reason" {
+        let diagnostic = config
+            .violation_diagnostic
+            .as_ref()
+            .ok_or("violation_diagnostic_not_configured")?;
+        return violations::invoke(
+            value,
+            diagnostic,
+            0,
+            remaining_budget(value, timeout, started)?,
+        );
     }
     remaining_budget(value, timeout, started)?;
     if socket.as_os_str().is_empty() && value["operation"] != "check_session_dir" {
